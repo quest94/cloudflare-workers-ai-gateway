@@ -1,72 +1,75 @@
-# OpenAPI Template
+# Workers AI Gateway
 
-[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/cloudflare/templates/tree/main/chanfana-openapi-template)
+将 Cloudflare Workers AI 的 API 转换为 OpenAI 兼容格式的网关，可直接对接 Claude Code 等使用 OpenAI API 的前端客户端。
 
-![OpenAPI Template Preview](https://imagedelivery.net/wSMYJvS3Xw-n339CbDyDIA/91076b39-1f5b-46f6-7f14-536a6f183000/public)
+## 功能
 
-<!-- dash-content-start -->
+- **OpenAI 兼容接口**：提供 `/v1/chat/completions` 和 `/v1/models`，前端无需改动即可切换到 Workers AI 后端
+- **流式 / 非流式**：两种模式均支持，流式响应包含心跳防冷启动超时
+- **API Key 鉴权**：通过环境变量配置，未配置时放行所有请求
+- **多模态降级**：`messages` 中数组形式的多模态内容自动抽取文本片段转发
 
-This is a Cloudflare Worker with OpenAPI 3.1 Auto Generation and Validation using [chanfana](https://github.com/cloudflare/chanfana) and [Hono](https://github.com/honojs/hono).
+## 接口
 
-This is an example project made to be used as a quick start into building OpenAPI compliant Workers that generates the
-`openapi.json` schema automatically from code and validates the incoming request to the defined parameters or request body.
+| 路径 | 方法 | 说明 |
+|------|------|------|
+| `/v1/chat/completions` | POST | 文本生成（OpenAI 兼容） |
+| `/v1/models` | GET | 可用模型列表（OpenAI `list` 格式） |
+| `/health` | GET | 健康检查 |
 
-This template includes various endpoints, a D1 database, and integration tests using [Vitest](https://vitest.dev/) as examples. In endpoints, you will find [chanfana D1 AutoEndpoints](https://chanfana.com/endpoints/auto/d1) and a [normal endpoint](https://chanfana.com/endpoints/defining-endpoints) to serve as examples for your projects.
+## 快速开始
 
-Besides being able to see the OpenAPI schema (openapi.json) in the browser, you can also extract the schema locally no hassle by running this command `npm run schema`.
-
-<!-- dash-content-end -->
-
-> [!IMPORTANT]
-> When using C3 to create this project, select "no" when it asks if you want to deploy. You need to follow this project's [setup steps](https://github.com/cloudflare/templates/tree/main/openapi-template#setup-steps) before deploying.
-
-## Getting Started
-
-Outside of this repo, you can start a new project with this template using [C3](https://developers.cloudflare.com/pages/get-started/c3/) (the `create-cloudflare` CLI):
+### 1. 安装依赖
 
 ```bash
-npm create cloudflare@latest -- --template=cloudflare/templates/openapi-template
+npm install
 ```
 
-A live public deployment of this template is available at [https://openapi-template.templates.workers.dev](https://openapi-template.templates.workers.dev)
+### 2. 配置鉴权（可选）
 
-## Setup Steps
+本地开发：在项目根目录创建 `.dev.vars`（已被 `.gitignore` 忽略）：
 
-1. Install the project dependencies with a package manager of your choice:
-   ```bash
-   npm install
-   ```
-2. Create a [D1 database](https://developers.cloudflare.com/d1/get-started/) with the name "openapi-template-db":
-   ```bash
-   npx wrangler d1 create openapi-template-db
-   ```
-   ...and update the `database_id` field in `wrangler.json` with the new database ID.
-3. Run the following db migration to initialize the database (notice the `migrations` directory in this project):
-   ```bash
-   npx wrangler d1 migrations apply DB --remote
-   ```
-4. Deploy the project!
-   ```bash
-   npx wrangler deploy
-   ```
-5. Monitor your worker
-   ```bash
-   npx wrangler tail
-   ```
+```
+API_KEY=your-secret-key
+```
 
-## Testing
+线上环境：
 
-This template includes integration tests using [Vitest](https://vitest.dev/). To run the tests locally:
+```bash
+npx wrangler secret put API_KEY
+```
+
+> **不要**将 API Key 写入 `wrangler.jsonc` 的 `vars` 字段。
+
+### 3. 本地开发
+
+```bash
+npm run dev
+```
+
+> `dev` 脚本内部调用 `pnpm seedLocalDb`，需先安装 pnpm。
+
+### 4. 部署
+
+```bash
+npm run deploy
+```
+
+## 测试
 
 ```bash
 npm run test
 ```
 
-Test files are located in the `tests/` directory, with examples demonstrating how to test your endpoints and database interactions.
+> 现有测试断言的是模板遗留路由，与当前网关不匹配。
 
-## Project structure
+## 其他命令
 
-1. Your main router is defined in `src/index.ts`.
-2. Each endpoint has its own file in `src/endpoints/`.
-3. Integration tests are located in the `tests/` directory.
-4. For more information read the [chanfana documentation](https://chanfana.com/), [Hono documentation](https://hono.dev/docs), and [Vitest documentation](https://vitest.dev/guide/).
+```bash
+npm run cf-typegen   # 重新生成 worker-configuration.d.ts
+```
+
+## 项目结构
+
+- `src/index.ts` — 网关全部逻辑：鉴权、CORS、路由、SSE 解析、OpenAI 格式转换
+- `src/endpoints/`、`migrations/`、`tests/` — 模板遗留物，与网关无关
