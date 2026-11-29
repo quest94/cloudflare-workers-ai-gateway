@@ -6,7 +6,8 @@ import {
   collectFullText,
   type AccumulatedToolCall,
 } from "../src/stream";
-import { estimateToolTokens, convertAnthropicTools, convertAnthropicToolChoice, buildAIOptions } from "../src/ai";
+import { estimateToolTokens, estimateOutputTokens, convertAnthropicTools, convertAnthropicToolChoice, buildAIOptions } from "../src/ai";
+import { convertOpenAIMessages, convertAnthropicMessages, estimatePromptTokens } from "../src/messages";
 import { extractChunk, parseSSEChunks } from "../src/sse";
 import { errorResponse } from "../src/errors";
 import { handleRequest } from "../src/index";
@@ -155,6 +156,55 @@ describe("validToolCalls / estimateToolTokens", () => {
   it("空调用列表 token 为 0，非空（已过滤）调用按 JSON 估算", () => {
     expect(estimateToolTokens([])).toBe(0);
     expect(estimateToolTokens([{ id: "1", name: "f", arguments: "{}" }])).toBeGreaterThan(0);
+  });
+
+  it("estimateOutputTokens = 文本 token + 工具调用 token", () => {
+    expect(estimateOutputTokens("", [])).toBe(0);
+    expect(estimateOutputTokens("你好", [])).toBe(2);
+    const withTool = estimateOutputTokens("你好", [{ id: "1", name: "f", arguments: "{}" }]);
+    expect(withTool).toBeGreaterThan(2);
+  });
+});
+
+describe("消息转换", () => {
+  it("convertOpenAIMessages 过滤脏消息并拼接工具调用历史", () => {
+    const out = convertOpenAIMessages([
+      { content: "no-role" },
+      { role: "", content: "empty-role" },
+      null,
+      { role: "assistant", content: null, tool_calls: [{ function: { name: "f", arguments: "{}" } }] },
+      { role: "user", content: "hi" },
+    ]);
+    expect(out).toEqual([
+      { role: "assistant", content: "Tool call: f({})" },
+      { role: "user", content: "hi" },
+    ]);
+  });
+
+  it("convertAnthropicMessages 抽取 system 与 content 块", () => {
+    const out = convertAnthropicMessages({
+      system: [{ type: "text", text: "sys" }],
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "a" },
+            { type: "image", source: {} },
+            { type: "tool_result", is_error: true, content: "boom" },
+          ],
+        },
+        { role: "", content: "skip" },
+      ],
+    });
+    expect(out).toEqual([
+      { role: "system", content: "sys" },
+      { role: "user", content: "a\nTool error: boom" },
+    ]);
+  });
+
+  it("estimatePromptTokens 对每条消息累加", () => {
+    expect(estimatePromptTokens([{ content: "你好" }, { content: "" }])).toBe(2);
+    expect(estimatePromptTokens([])).toBe(0);
   });
 });
 

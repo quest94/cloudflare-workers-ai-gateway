@@ -1,7 +1,7 @@
-import { genId, isModelNotFound, estimateTokens } from "./utils";
+import { genId, isModelNotFound } from "./utils";
 import { MAX_BODY_BYTES } from "./constants";
 import { openaiError } from "./errors";
-import { buildAIOptions, estimateToolTokens } from "./ai";
+import { buildAIOptions, estimateOutputTokens } from "./ai";
 import { accumulateToolCalls, validToolCalls, collectFullText, streamAIAsSSE } from "./stream";
 import type { AccumulatedToolCall } from "./types";
 import { convertOpenAIMessages, estimatePromptTokens } from "./messages";
@@ -116,7 +116,7 @@ export async function handleChatCompletions(request: Request, env: Env): Promise
           const tools = validToolCalls(toolCallStore);
           // 工具调用 token 只按最终累积结果计一次，增量重发形态下逐段累加会重复计数；
           // 文本 token 也按完整文本一次性估算，避免逐段 ceil 高估
-          completionTokens = estimateTokens(rawText) + estimateToolTokens(tools);
+          completionTokens = estimateOutputTokens(rawText, tools);
           // 无论是否请求 usage，都先发一个明确的收尾块（工具调用则以 tool_calls 结束）
           send(chunk({}, tools.length ? "tool_calls" : "stop"));
           // 根据客户端是否请求 include_usage，发送 usage 收尾块
@@ -143,7 +143,7 @@ export async function handleChatCompletions(request: Request, env: Env): Promise
         aiResponse as unknown as AsyncIterable<string | Uint8Array>
       );
 
-      const completionTokens = estimateTokens(fullText) + estimateToolTokens(tools);
+      const completionTokens = estimateOutputTokens(fullText, tools);
 
       const responseData = {
         id: genId("chatcmpl"),

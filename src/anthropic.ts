@@ -1,7 +1,7 @@
-import { genId, estimateTokens } from "./utils";
+import { genId } from "./utils";
 import { MAX_BODY_BYTES, CONNECT_TIMEOUT_MS } from "./constants";
 import { anthropicError } from "./errors";
-import { buildAIOptions, convertAnthropicTools, convertAnthropicToolChoice, estimateToolTokens } from "./ai";
+import { buildAIOptions, convertAnthropicTools, convertAnthropicToolChoice, estimateOutputTokens } from "./ai";
 import { accumulateToolCalls, validToolCalls, collectFullText, streamAIAsSSE } from "./stream";
 import { convertAnthropicMessages, estimatePromptTokens } from "./messages";
 import type { AccumulatedToolCall } from "./types";
@@ -224,7 +224,7 @@ export async function handleMessagesViaWorkersAI(env: Env, body: any): Promise<R
         const tools = validToolCalls(toolCallStore);
         // 工具调用 token 只按最终累积结果计一次，增量重发形态下逐段累加会重复计数；
         // 文本 token 也按完整文本一次性估算，避免逐段 ceil 高估
-        outputTokens = estimateTokens(rawText) + estimateToolTokens(tools);
+        outputTokens = estimateOutputTokens(rawText, tools);
         if (textBlockStarted) {
           sse(send, "content_block_stop", { type: "content_block_stop", index: 0 });
         } else if (!tools.length) {
@@ -268,7 +268,7 @@ export async function handleMessagesViaWorkersAI(env: Env, body: any): Promise<R
     const { text: fullText, toolCalls: tools } = await collectFullText(
       aiResponse as unknown as AsyncIterable<string | Uint8Array>
     );
-    const outputTokens = estimateTokens(fullText) + estimateToolTokens(tools);
+    const outputTokens = estimateOutputTokens(fullText, tools);
 
     // 文本在前，工具调用 block 在后；有工具调用时 stop_reason = "tool_use"。
     // 空文本且无工具调用时也保留空 text block——Anthropic 协议要求 content 至少一个块

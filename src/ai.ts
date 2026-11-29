@@ -6,6 +6,12 @@ export function estimateToolTokens(tools: AccumulatedToolCall[]): number {
   return tools.length ? estimateTokens(JSON.stringify(tools)) : 0;
 }
 
+// 输出 token 估算 = 文本 + 工具调用，两个协议分支的流式/非流式共用，
+// 避免 openai.ts / anthropic.ts 里重复 "estimateTokens(text) + estimateToolTokens(tools)"
+export function estimateOutputTokens(text: string, tools: AccumulatedToolCall[]): number {
+  return estimateTokens(text) + estimateToolTokens(tools);
+}
+
 // Anthropic tools（{name, description, input_schema}）→ Workers AI / OpenAI 格式
 export function convertAnthropicTools(tools: any): unknown {
   if (!Array.isArray(tools)) return undefined;
