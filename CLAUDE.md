@@ -24,14 +24,14 @@ npm run deploy             # 部署
 npm run cf-typegen         # 重新生成 worker-configuration.d.ts（不要手改该文件）
 ```
 
-本地鉴权：在 `.dev.vars`（已被 `.gitignore` 忽略）中设置 `API_KEY=...`（网关自身鉴权）、`ANTHROPIC_API_KEY=...`（透传 Anthropic 用的统一凭证）；线上用 `npx wrangler secret put API_KEY` / `npx wrangler secret put ANTHROPIC_API_KEY`。不要把它们写进 `wrangler.jsonc` 的 `vars`。
+本地鉴权：在 `.dev.vars`（已被 `.gitignore` 忽略）中设置 `ACCESS_API_KEY=...`（网关自身鉴权）、`ANTHROPIC_API_KEY=...`（透传 Anthropic 用的统一凭证）；线上用 `npx wrangler secret put ACCESS_API_KEY` / `npx wrangler secret put ANTHROPIC_API_KEY`。不要把它们写进 `wrangler.jsonc` 的 `vars`。
 
 ## 请求处理架构（src/index.ts）
 
 单个 `fetch` 处理器按顺序处理（入口 `fetch` 先统一补 CORS 头，再委托 `handleRequest`）：
 
 1. **CORS 预检**：`OPTIONS` 统一返回允许 `Content-Type, Authorization, anthropic-*, x-api-key` 的响应头；置于鉴权之前——浏览器预检不携带凭证头，先鉴权会挡掉所有浏览器客户端。
-2. **鉴权**：`env.API_KEY` 存在时校验请求凭证，**同时接受 `Authorization: Bearer <API_KEY>` 与 `x-api-key: <API_KEY>`**（Anthropic 生态客户端如 Claude Code 用后者），不匹配返回 401 JSON；未配置则放行。
+2. **鉴权**：`env.ACCESS_API_KEY` 存在时校验请求凭证，**同时接受 `Authorization: Bearer <ACCESS_API_KEY>` 与 `x-api-key: <ACCESS_API_KEY>`**（Anthropic 生态客户端如 Claude Code 用后者），不匹配返回 401 JSON；未配置则放行。
 3. **`GET /v1/models`**：返回硬编码的 Workers AI 模型列表（OpenAI `list` 格式），每个模型旁用注释写明选型理由（省额度 / 工具调用友好 / 编程专用等）。
 4. **`POST /v1/chat/completions`**：
    - 校验 `model`、`messages` 必填；`messages` 中数组形式的多模态内容只抽取 `type === "text"` 的片段拼接后转发。
@@ -51,6 +51,6 @@ npm run cf-typegen         # 重新生成 worker-configuration.d.ts（不要手�
 - 包管理器统一用 npm：`package.json` 与 `package-lock.json` 均为 npm 产物，新增脚本时保持 npm 习惯。
 - `wrangler.jsonc` 只有 `AI` 一个 binding；网关本身不使用 D1。
 - 模型 ID 必须与 Workers AI 实际可用模型一致；新增/替换模型时同时更新 `/v1/models` 列表。
-- `src/index.ts` 自己声明了 `Env` 接口（含 `AI: Ai`、`API_KEY: string`、`ANTHROPIC_API_KEY: string`，分别对应 `wrangler.jsonc` 的 `ai.binding`、网关鉴权 secret、Anthropic 透传凭证 secret）。
+- `src/index.ts` 自己声明了 `Env` 接口（含 `AI: Ai`、`ACCESS_API_KEY: string`、`ANTHROPIC_API_KEY: string`，分别对应 `wrangler.jsonc` 的 `ai.binding`、网关鉴权 secret、Anthropic 透传凭证 secret）。
 - SSE 解析已刻意避开 `JSON.parse` 直接消费流的方式，改动时保持“逐行 + 容错”的解析语义。
 - `GET /v1/models` 返回的 `created` 字段是硬编码的固定时间戳（`1677610602`），非动态生成；新增模型时沿用同一值即可，不必计算当前时间。

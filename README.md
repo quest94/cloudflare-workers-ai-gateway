@@ -32,14 +32,14 @@ npm install
 本地开发：在项目根目录创建 `.dev.vars`（已被 `.gitignore` 忽略）：
 
 ```
-API_KEY=your-secret-key
+ACCESS_API_KEY=your-secret-key
 ANTHROPIC_API_KEY=your-anthropic-key
 ```
 
 线上环境：
 
 ```bash
-npx wrangler secret put API_KEY
+npx wrangler secret put ACCESS_API_KEY
 npx wrangler secret put ANTHROPIC_API_KEY
 ```
 

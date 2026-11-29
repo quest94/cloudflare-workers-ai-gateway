@@ -3,7 +3,7 @@
 export interface Env {
   AI: Ai;
   // 两者均为 secret，未设置时运行时是 undefined，故声明为可选
-  API_KEY?: string;
+  ACCESS_API_KEY?: string;
   ANTHROPIC_API_KEY?: string;
 }
 
@@ -855,13 +855,13 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
     });
   }
 
-  // 基础认证检查（如果设置了 API_KEY）。
+  // 基础认证检查（如果设置了 ACCESS_API_KEY）。
   // 同时接受 Authorization: Bearer（OpenAI 习惯）与 x-api-key（Anthropic 习惯，Claude Code 用后者）。
-  if (env.API_KEY) {
+  if (env.ACCESS_API_KEY) {
     const apiKey =
       request.headers.get("Authorization")?.replace(/^Bearer\s+/, "") ??
       request.headers.get("x-api-key");
-    if (!apiKey || !safeEqual(apiKey, env.API_KEY)) {
+    if (!apiKey || !safeEqual(apiKey, env.ACCESS_API_KEY)) {
       // 错误格式按接口区分：/v1/messages 的客户端期待 Anthropic 错误结构
       if (url.pathname === "/v1/messages") {
         return errorResponse(401, {
