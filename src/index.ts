@@ -76,6 +76,8 @@ const MODELS = {
     },
   ],
 };
+// 预序列化：/v1/models 每次请求直接返回字符串，省去重复 JSON.stringify
+const MODELS_JSON = JSON.stringify(MODELS);
 
 // 启发式 token 估算（中日韩字符约 1 token，其他字符 0.25 token）
 function estimateTokens(text: string): number {
@@ -506,6 +508,13 @@ async function handleMessages(request: Request, env: Env): Promise<Response> {
       error: { type: "invalid_request_error", message: "Invalid JSON" },
     });
   }
+  // JSON.parse("null") 会返回 null 不抛错，需显式拦截非对象 body，避免下面访问属性抛 TypeError
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return errorResponse(400, {
+      type: "error",
+      error: { type: "invalid_request_error", message: "request body must be a JSON object" },
+    });
+  }
 
   const model = typeof body.model === "string" ? body.model : "";
   // 透传前先校验 model：缺失或非字符串时直接 400，省一次注定失败的上游往返
@@ -649,6 +658,7 @@ async function handleMessagesViaWorkersAI(env: Env, body: any): Promise<Response
 
   // Anthropic content 可能是 string 或 [{type:"text"},{type:"tool_use"},{type:"tool_result"}]
   for (const m of body.messages ?? []) {
+    if (!m || typeof m !== "object") continue; // 数组含 null/原始值时跳过，避免访问属性抛 TypeError
     let content: string;
     if (typeof m.content === "string") {
       content = m.content;
@@ -874,7 +884,7 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
 
   // 1. 模型列表接口 (OpenAI 兼容)
   if (url.pathname === "/v1/models" && request.method === "GET") {
-    return new Response(JSON.stringify(MODELS), {
+    return new Response(MODELS_JSON, {
       headers: { "Content-Type": "application/json; charset=utf-8" },
     });
   }
@@ -887,6 +897,10 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
     } catch {
       // 坏 JSON 是客户端问题，应 400 而非 500
       return errorResponse(400, { error: { message: "Invalid JSON", type: "invalid_request_error" } });
+    }
+    // request.json() 对 "null" 返回 null 不抛错，解构 null 会抛 TypeError → 500，应 400
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return errorResponse(400, { error: { message: "request body must be a JSON object", type: "invalid_request_error" } });
     }
     try {
       const { model, messages, stream = false, stream_options } = body;
