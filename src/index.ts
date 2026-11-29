@@ -430,6 +430,11 @@ export default {
 async function handleRequest(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
 
+    // 健康检查：置于鉴权之前，外部拨测（uptime monitor）无需携带凭证即可探活
+    if (url.pathname === "/health") {
+      return new Response("OK", { status: 200 });
+    }
+
     // CORS 预检处理：置于鉴权之前——浏览器预检请求不会携带凭证头，
     // 若先鉴权会把所有浏览器客户端挡在门外。
     if (request.method === "OPTIONS") {
@@ -682,10 +687,6 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
       }
     }
 
-    // 健康检查
-    if (url.pathname === "/health") {
-      return new Response("OK", { status: 200 });
-    }
-
+    // 健康检查已在 handleRequest 开头（鉴权之前）处理
     return new Response("Not Found", { status: 404 });
 }
