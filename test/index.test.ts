@@ -1,24 +1,17 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
+import { estimateTokens, extractText, safeEqual, isModelNotFound } from "../src/utils";
 import {
-  estimateTokens,
-  extractText,
-  safeEqual,
   accumulateToolCalls,
   validToolCalls,
-  estimateToolTokens,
-  convertAnthropicTools,
-  convertAnthropicToolChoice,
-  extractChunk,
-  parseSSEChunks,
   collectFullText,
-  buildAIOptions,
-  isModelNotFound,
-  errorResponse,
-  handleRequest,
-  handleMessagesViaWorkersAI,
-  type Env,
   type AccumulatedToolCall,
-} from "../src/index";
+} from "../src/stream";
+import { estimateToolTokens, convertAnthropicTools, convertAnthropicToolChoice, buildAIOptions } from "../src/ai";
+import { extractChunk, parseSSEChunks } from "../src/sse";
+import { errorResponse } from "../src/errors";
+import { handleRequest } from "../src/index";
+import { handleMessagesViaWorkersAI } from "../src/anthropic";
+import type { Env } from "../src/env";
 import worker from "../src/index";
 
 // 构造一个模拟 Workers AI SSE 输出的异步迭代器（逐行 yield，带换行符）

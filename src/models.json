@@ -1,0 +1,47 @@
+{
+  "object": "list",
+  "data": [
+    {
+      "id": "@cf/qwen/qwen3-30b-a3b-fp8",
+      "object": "model",
+      "created": 1677610602,
+      "owned_by": "qwen"
+    },
+    {
+      "id": "@cf/zai-org/glm-4.7-flash",
+      "object": "model",
+      "created": 1677610602,
+      "owned_by": "zai-org"
+    },
+    {
+      "id": "@cf/qwen/qwen2.5-coder-32b-instruct",
+      "object": "model",
+      "created": 1677610602,
+      "owned_by": "qwen"
+    },
+    {
+      "id": "@cf/google/gemma-4-26b-a4b-it",
+      "object": "model",
+      "created": 1677610602,
+      "owned_by": "google"
+    },
+    {
+      "id": "@cf/openai/gpt-oss-20b",
+      "object": "model",
+      "created": 1677610602,
+      "owned_by": "openai"
+    },
+    {
+      "id": "@cf/mistralai/mistral-small-3.1-24b-instruct",
+      "object": "model",
+      "created": 1677610602,
+      "owned_by": "mistralai"
+    },
+    {
+      "id": "@cf/meta/llama-3.1-8b-instruct-awq",
+      "object": "model",
+      "created": 1677610602,
+      "owned_by": "meta"
+    }
+  ]
+}

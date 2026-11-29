@@ -6,7 +6,26 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 这是一个**Cloudflare Workers AI 网关**，把前端请求转换成 Workers AI 调用，并按 OpenAI / Anthropic Messages 兼容格式返回。
 
-关键判断：`wrangler.jsonc` 的 `main` 指向 `src/index.ts`，这是一个直接用 `fetch` 手写路由的 Worker，**没有 Hono/chanfana，也没有 D1 binding**。整个项目只有这一个源文件，修改 API 行为只看 `src/index.ts`。
+关键判断：`wrangler.jsonc` 的 `main` 指向 `src/index.ts`，这是一个直接用 `fetch` 手写路由的 Worker，**没有 Hono/chanfana，也没有 D1 binding**。代码已按职责拆分到 `src/` 下多个模块，`src/index.ts` 只保留入口、路由与鉴权；各模块职责见下方「代码结构」。
+
+## 代码结构（src/）
+
+| 文件 | 职责 |
+|------|------|
+| `index.ts` | 入口 `default.fetch`（统一补 CORS）+ `handleRequest` 路由 / 鉴权 / 404 |
+| `constants.ts` | 时间阈值（心跳 / stall / 连接超时）、body 上限、CJK 正则 |
+| `env.ts` | `Env` 接口（AI binding + 两个 secret） |
+| `models.json` | `/v1/models` 模型列表数据；`models.ts` 预序列化导出 `MODELS_JSON` |
+| `utils.ts` | `estimateTokens` / `extractText` / `safeEqual` / `genId` / `safeReturn` / `isModelNotFound` |
+| `errors.ts` | `errorResponse` / `anthropicError` / `openaiError` |
+| `sse.ts` | `extractChunk` / `parseSSEChunks`（逐行容错解析 Workers AI SSE） |
+| `stream.ts` | `AccumulatedToolCall` 累积、`streamAIAsSSE` 流式骨架、`collectFullText` 非流式聚合 |
+| `ai.ts` | `buildAIOptions` / `convertAnthropicTools` / `convertAnthropicToolChoice` / `estimateToolTokens` |
+| `messages.ts` | `convertOpenAIMessages` / `convertAnthropicMessages` / `estimatePromptTokens` |
+| `openai.ts` | `handleChatCompletions`（`/v1/chat/completions`） |
+| `anthropic.ts` | `handleMessages` / `proxyToAnthropic` / `handleMessagesViaWorkersAI`（`/v1/messages`） |
+
+依赖方向自上而下：`index → openai/anthropic → ai/messages/stream → sse/utils/errors/constants`，无循环。
 
 ## 两类接口
 
@@ -29,11 +48,11 @@ npm run test:watch         # 测试监听模式
 ## 测试基建
 
 - 测试框架用 **Vitest**（`npm test` 走 `vitest run`，`npm run test:watch` 走监听模式），配置在 `vitest.config.mts`，用例统一放 `test/` 目录。
-- 用例在 Node 环境跑，不依赖 `workerd` runtime。被测代码是 `src/index.ts` 里导出的纯函数 / `handleRequest` / `handleMessages` 等——为此这些函数都加了 `export`。
+- 用例在 Node 环境跑，不依赖 `workerd` runtime。被测代码是各模块导出的纯函数 / `handleRequest` / `handleMessages` 等——为此这些函数都加了 `export`。测试文件的 import 直接指向各模块（`../src/utils`、`../src/stream`、`../src/ai`、`../src/sse`、`../src/errors`、`../src/anthropic`），`index.ts` 只导出 `handleRequest` 与 `default`。
 - 模拟 Workers AI 的标准做法：构造一个 `Env`，其 `AI.run` 用 `vi.fn(async () => sse(...))` 返回一个逐行 `yield` 的 SSE 异步迭代器（见 `test/index.test.ts` 的 `makeEnv` / `sse` 工具函数）。
 - 模拟 Anthropic 透传：用 `vi.stubGlobal("fetch", ...)` 拦截 `proxyToAnthropic` 里的上游 `fetch`，断言转发目标 URL、`x-api-key`、`anthropic-beta` 头与 body 原样透传。
 - `handleRequest` / `handleMessages` 返回的是标准 `Response`，断言时直接 `resp.json()` / `resp.text()`；流式分支断言返回体里包含对应的事件名（如 `event: message_start`）。
-- `tsconfig.json` 的 `include` 只有 `["src"]`，故 `tsc --noEmit` 不检查 `test/`；测试文件由 vitest 的 esbuild 转译运行，改 `src/index.ts` 的导出签名时若影响测试，`npm test` 会即时暴露。
+- `tsconfig.json` 的 `include` 只有 `["src"]`，故 `tsc --noEmit` 不检查 `test/`；测试文件由 vitest 的 esbuild 转译运行，改各模块的导出签名时若影响测试，`npm test` 会即时暴露。`models.json` 的 JSON 导入由 `moduleResolution: "bundler"` 隐式支持（无需显式 `resolveJsonModule`）；新增/替换模型只改 `src/models.json`，选型理由记在 `src/models.ts` 顶部注释。
 - CI 同时跑 `npx tsc --noEmit`（类型检查）与 `npm test`（测试）——vitest 的 esbuild 转换不校验类型，只跑测试会漏掉 `src/index.ts` 的类型错误。
 - Anthropic 错误响应统一走 `anthropicError(status, type, message)` helper，不要再手写 `errorResponse(status, { type: "error", error: { type, message } })` 嵌套对象。
 
@@ -63,7 +82,7 @@ npm run test:watch         # 测试监听模式
 
 - 包管理器统一用 npm：`package.json` 与 `package-lock.json` 均为 npm 产物，新增脚本时保持 npm 习惯。
 - `wrangler.jsonc` 只有 `AI` 一个 binding；网关本身不使用 D1。
-- 模型 ID 必须与 Workers AI 实际可用模型一致；新增/替换模型时同时更新 `/v1/models` 列表。
-- `src/index.ts` 自己声明了 `Env` 接口（含 `AI: Ai`、`ACCESS_API_KEY: string`、`ANTHROPIC_API_KEY: string`，分别对应 `wrangler.jsonc` 的 `ai.binding`、网关鉴权 secret、Anthropic 透传凭证 secret）。
+- 模型 ID 必须与 Workers AI 实际可用模型一致；新增/替换模型时更新 `src/models.json`。
+- `Env` 接口在 `src/env.ts`（含 `AI: Ai`、`ACCESS_API_KEY?: string`、`ANTHROPIC_API_KEY?: string`，分别对应 `wrangler.jsonc` 的 `ai.binding`、网关鉴权 secret、Anthropic 透传凭证 secret）。
 - SSE 解析已刻意避开 `JSON.parse` 直接消费流的方式，改动时保持“逐行 + 容错”的解析语义。
 - `GET /v1/models` 返回的 `created` 字段是硬编码的固定时间戳（`1677610602`），非动态生成；新增模型时沿用同一值即可，不必计算当前时间。
