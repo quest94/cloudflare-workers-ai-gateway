@@ -23,6 +23,18 @@ function estimateTokens(text: string): number {
   return Math.ceil(cjk + nonCjk * 0.25);
 }
 
+// 从 OpenAI / Anthropic 的 content 字段抽取文本：string 直返，
+// 数组形式只取 type === "text" 的片段拼接（多模态 content 中的图片等被忽略）
+function extractText(content: any): string {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content))
+    return content
+      .filter((c: any) => c?.type === "text")
+      .map((c: any) => c?.text ?? "")
+      .join("\n");
+  return "";
+}
+
 // 恒时比较 API key，避免逐字符短路比较的时序侧信道。
 // 长度不同直接返回 false（仅泄露长度，不泄露内容）。
 function safeEqual(a: string, b: string): boolean {
@@ -35,6 +47,16 @@ function safeEqual(a: string, b: string): boolean {
 // 生成并发安全 ID：时间戳 + 随机后缀，同毫秒的并发请求不会碰撞
 function genId(prefix: string): string {
   return `${prefix}_${Date.now().toString(36)}${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
+}
+
+// 安全终止上游迭代器：流可能已被客户端取消 / 上游已关闭，return() 会抛 TypeError，
+// 静默吞掉即可（终止只是提前结束消费的优化，失败不影响正确性）
+function safeReturn(aiResponse: any) {
+  try {
+    aiResponse?.return?.();
+  } catch {
+    // 上游流已关闭，无需处理
+  }
 }
 
 // ===== Workers AI 工具调用累积 =====
@@ -79,6 +101,11 @@ function accumulateToolCalls(store: AccumulatedToolCall[], items: any[]): (numbe
 // 过滤出有效调用（有工具名的），供输出转换使用
 function validToolCalls(store: AccumulatedToolCall[]): AccumulatedToolCall[] {
   return store.filter((t) => t.name);
+}
+
+// 工具调用 token 估算：无有效调用时为 0，避免 JSON.stringify([]) 把 "[]" 算成 1 token
+function estimateToolTokens(tools: AccumulatedToolCall[]): number {
+  return tools.length ? estimateTokens(JSON.stringify(tools)) : 0;
 }
 
 // Anthropic tools（{name, description, input_schema}）→ Workers AI / OpenAI 格式
@@ -226,7 +253,7 @@ function streamAIAsSSE(
           // 置位 cancelled：阻止后续 onDone / onText 再写入已关闭的流
           cancelled = true;
           stopHeartbeat();
-          (aiResponse as any)?.return?.();
+          safeReturn(aiResponse);
           // close 抛 TypeError 说明流已被客户端取消，静默吞掉
           try { controller.close(); } catch { /* 流已被客户端取消 */ }
         }, STALL_TIMEOUT_MS);
@@ -264,7 +291,7 @@ function streamAIAsSSE(
     // 停止消费 Workers AI 输出（Workers 按 CPU 时间计费，不白烧钱）
     cancel() {
       cancelled = true;
-      (aiResponse as any)?.return?.();
+      safeReturn(aiResponse);
     },
   });
 
@@ -283,7 +310,8 @@ function streamAIAsSSE(
 // 触发时抛错并终止上游迭代器（Workers AI 按 CPU 时间计费）。
 async function collectFullText(
   aiResponse: AsyncIterable<string | Uint8Array>,
-  idleMs = 60_000
+  // 非流式聚合的挂死兜底与流式 STALL_TIMEOUT_MS 对齐，慢速长生成不会被误杀
+  idleMs = STALL_TIMEOUT_MS
 ): Promise<{ text: string; toolCalls: AccumulatedToolCall[] }> {
   let fullText = "";
   const toolCallStore: AccumulatedToolCall[] = [];
@@ -312,7 +340,7 @@ async function collectFullText(
   try {
     await Promise.race([consume, timedOut]);
   } catch (e) {
-    (aiResponse as any)?.return?.();
+    safeReturn(aiResponse);
     throw e;
   } finally {
     clearTimeout(timer);
@@ -369,7 +397,7 @@ function isModelNotFound(e: any): boolean {
 // 统一错误响应：OpenAI 分支用 {error:{message}}，Anthropic 分支用 {type:"error"}
 function errorResponse(
   status: number,
-  body: { error: { message: string } } | { type: "error"; error: { type: string; message: string } }
+  body: { error: { message: string; type?: string } } | { type: "error"; error: { type: string; message: string } }
 ): Response {
   return new Response(JSON.stringify(body), {
     status,
@@ -510,10 +538,7 @@ async function handleMessagesViaWorkersAI(env: Env, body: any): Promise<Response
           if (c.type === "tool_use") return `Tool call: ${c.name ?? "unknown"}(${JSON.stringify(c.input ?? {})})`;
           if (c.type === "tool_result") {
             // tool_result.content 可能是 string 或 [{type:"text",text}]（Claude Code 常用数组形式）
-            if (typeof c.content === "string") return c.content;
-            if (Array.isArray(c.content))
-              return c.content.filter((x: any) => x.type === "text").map((x: any) => x.text).join("\n");
-            return "";
+            return extractText(c.content);
           }
           return "";
         })
@@ -583,11 +608,12 @@ async function handleMessagesViaWorkersAI(env: Env, body: any): Promise<Response
       },
       onToolCalls: (toolCalls) => {
         // 静默累积：文本块已开始，工具调用作为后续 content block 在 onDone 中补发
-        outputTokens += estimateTokens(JSON.stringify(toolCalls));
         accumulateToolCalls(toolCallStore, toolCalls);
       },
       onDone: (send) => {
         const tools = validToolCalls(toolCallStore);
+        // 工具调用 token 只按最终累积结果计一次，增量重发形态下逐段累加会重复计数
+        outputTokens += estimateToolTokens(tools);
         sse(send, "content_block_stop", { type: "content_block_stop", index: 0 });
         if (tools.length) {
           // 有工具调用时，stop_reason 按协议应为 tool_use
@@ -623,7 +649,7 @@ async function handleMessagesViaWorkersAI(env: Env, body: any): Promise<Response
     const { text: fullText, toolCalls: tools } = await collectFullText(
       aiResponse as unknown as AsyncIterable<string | Uint8Array>
     );
-    const outputTokens = estimateTokens(fullText) + estimateTokens(JSON.stringify(tools));
+    const outputTokens = estimateTokens(fullText) + estimateToolTokens(tools);
 
     // 文本在前，工具调用 block 在后；有工具调用时 stop_reason = "tool_use"。
     // 空文本且无工具调用时也保留空 text block——Anthropic 协议要求 content 至少一个块
@@ -704,7 +730,7 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
             error: { type: "authentication_error", message: "Incorrect API key" },
           });
         }
-        return errorResponse(401, { error: { message: "Incorrect API key" } });
+        return errorResponse(401, { error: { message: "Incorrect API key", type: "invalid_request_error" } });
       }
     }
 
@@ -776,14 +802,14 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
         body = await request.json() as any;
       } catch {
         // 坏 JSON 是客户端问题，应 400 而非 500
-        return errorResponse(400, { error: { message: "Invalid JSON" } });
+        return errorResponse(400, { error: { message: "Invalid JSON", type: "invalid_request_error" } });
       }
       try {
         const { model, messages, stream = false, stream_options } = body;
 
         // 简单的请求参数校验
         if (!model || !messages || !Array.isArray(messages)) {
-          return errorResponse(400, { error: { message: "model and messages are required, messages must be an array" } });
+          return errorResponse(400, { error: { message: "model and messages are required, messages must be an array", type: "invalid_request_error" } });
         }
 
         // 检查是否需要返回 usage
@@ -791,25 +817,14 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
 
         let promptTokens = 0;
         for (const msg of messages) {
-          if (typeof msg.content === "string") {
-            promptTokens += estimateTokens(msg.content);
-          } else if (Array.isArray(msg.content)) {
-            for (const contentPart of msg.content) {
-              if (contentPart.type === "text") {
-                promptTokens += estimateTokens(contentPart.text || "");
-              }
-            }
-          }
+          promptTokens += estimateTokens(extractText(msg.content));
         }
 
         // 透传采样参数与 tools（buildAIOptions 内部有值才带）；
         // OpenAI tools 格式正是 Workers AI / vLLM 期望的格式，直接透传
         const aiOptions = buildAIOptions(body, messages.map((m: any) => ({
           role: m.role,
-          content: typeof m.content === "string" ? m.content :
-                   (Array.isArray(m.content)
-                     ? m.content.filter((c: any) => c.type === "text").map((c: any) => c.text).join("\n")
-                     : ""),
+          content: extractText(m.content),
         })), {
           tools: Array.isArray(body.tools) && body.tools.length ? body.tools : undefined,
           // OpenAI 的 tool_choice 语义与 Workers AI / vLLM 一致（auto / none / required / 具名），直接透传
@@ -852,7 +867,6 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
               send(chunk({ content: text }, null));
             },
             onToolCalls: (toolCalls, send) => {
-              completionTokens += estimateTokens(JSON.stringify(toolCalls));
               // 转成 OpenAI 增量格式直接下发，槽位序号兜底补上（客户端 SDK 靠它累积多个调用）
               const slots = accumulateToolCalls(toolCallStore, toolCalls);
               send(chunk({
@@ -869,6 +883,8 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
             },
             onDone: (send) => {
               const tools = validToolCalls(toolCallStore);
+              // 工具调用 token 只按最终累积结果计一次，增量重发形态下逐段累加会重复计数
+              completionTokens += estimateToolTokens(tools);
               // 无论是否请求 usage，都先发一个明确的收尾块（工具调用则以 tool_calls 结束）
               send(chunk({}, tools.length ? "tool_calls" : "stop"));
               // 根据客户端是否请求 include_usage，发送 usage 收尾块
@@ -894,7 +910,7 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
             aiResponse as unknown as AsyncIterable<string | Uint8Array>
           );
 
-          const completionTokens = estimateTokens(fullText) + estimateTokens(JSON.stringify(tools));
+          const completionTokens = estimateTokens(fullText) + estimateToolTokens(tools);
 
           const responseData = {
             id: genId("chatcmpl"),
@@ -939,9 +955,9 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
       } catch (e: any) {
         // 模型不存在 → 404（客户端报错更友好），其余兜底 500
         if (isModelNotFound(e)) {
-          return errorResponse(404, { error: { message: `Model '${body?.model}' not found` } });
+          return errorResponse(404, { error: { message: `Model '${body?.model}' not found`, type: "invalid_request_error" } });
         }
-        return errorResponse(500, { error: { message: String(e?.message ?? e) } });
+        return errorResponse(500, { error: { message: String(e?.message ?? e), type: "api_error" } });
       }
     }
 
@@ -976,6 +992,6 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
       });
     }
     return errorResponse(404, {
-      error: { message: `Not Found: ${url.pathname}` },
+      error: { message: `Not Found: ${url.pathname}`, type: "invalid_request_error" },
     });
 }
