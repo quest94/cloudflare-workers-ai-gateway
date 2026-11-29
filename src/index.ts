@@ -14,8 +14,9 @@ const STALL_TIMEOUT_MS = 300_000;
 // 透传 Anthropic 的连接阶段超时：数秒内拿不到响应头视为连不上，避免 Worker 无限等待
 const CONNECT_TIMEOUT_MS = 30_000;
 
-// CJK 区间正则提到模块级：replace 对 global 正则会重置 lastIndex，共享安全，
-// 避免流式分支每个 chunk 都重建 RegExp 对象
+// CJK 区间正则提到模块级：避免流式分支每个 chunk 都重建 RegExp 对象。
+// String.prototype.replace 不读取/不依赖 lastIndex（那是 exec/test 的行为），
+// 模块级共享安全。
 const CJK_RE = /[一-鿿぀-ヿ가-힯]/g;
 
 // 请求体大小上限：防恶意大 body 白耗 Worker CPU/内存（10MB）
@@ -503,6 +504,11 @@ function anthropicError(status: number, type: string, message: string): Response
   return errorResponse(status, { type: "error", error: { type, message } });
 }
 
+// OpenAI 错误响应快捷构造：统一 {error:{message,type}} 结构，与 anthropicError 对称
+function openaiError(status: number, type: string, message: string): Response {
+  return errorResponse(status, { error: { message, type } });
+}
+
 // ===== Anthropic Messages 兼容接口：按模型 ID 分流 =====
 // @cf/* 模型走 Workers AI 转换；其余（claude-* 等）透传到 api.anthropic.com。
 // 透传分支保留 anthropic-beta / safeguards / safeguard_results，使 Claude Code
@@ -622,9 +628,9 @@ export async function proxyToAnthropic(
       responseHeaders.set(k, v);
     }
   }
-  responseHeaders.set("Access-Control-Allow-Origin", "*");
   // 让浏览器 JS 能读到这些排障 / 限流头，否则 CORS 下对 JS 不可见。
   // Expose-Headers 不支持前缀通配符，anthropic-ratelimit-unified-* 必须显式列出
+  // （Access-Control-Allow-Origin 由入口 fetch 统一补，此处不重复设置）
   responseHeaders.set("Access-Control-Expose-Headers",
     "request-id, retry-after, x-should-retry, " +
     "anthropic-ratelimit-unified-requests-limit, anthropic-ratelimit-unified-requests-remaining, " +
@@ -654,7 +660,8 @@ export async function handleMessagesViaWorkersAI(env: Env, body: any): Promise<R
 
   // Anthropic content 可能是 string 或 [{type:"text"},{type:"tool_use"},{type:"tool_result"}]
   for (const m of body.messages ?? []) {
-    if (!m || typeof m !== "object" || Array.isArray(m)) continue; // 数组含 null/原始值/嵌套数组时跳过，避免访问属性抛 TypeError
+    // 数组含 null/原始值/嵌套数组/缺 role 的元素时跳过，避免访问属性抛 TypeError 或生成 role:undefined 脏消息
+    if (!m || typeof m !== "object" || Array.isArray(m) || typeof m.role !== "string") continue;
     let content: string;
     if (typeof m.content === "string") {
       content = m.content;
@@ -674,6 +681,9 @@ export async function handleMessagesViaWorkersAI(env: Env, body: any): Promise<R
           }
           return "";
         })
+        // 非 text/tool_use/tool_result 块（image/thinking/document 等）映射成空串，
+        // 不过滤会在 join 时留空段，造成中间多余换行
+        .filter((s: string) => s !== "")
         .join("\n");
     } else {
       content = "";
@@ -881,7 +891,7 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
       if (url.pathname === "/v1/messages") {
         return anthropicError(401, "authentication_error", "Incorrect API key");
       }
-      return errorResponse(401, { error: { message: "Incorrect API key", type: "invalid_request_error" } });
+      return openaiError(401, "invalid_request_error", "Incorrect API key");
     }
   }
 
@@ -893,7 +903,7 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
       if (url.pathname === "/v1/messages") {
         return anthropicError(413, "invalid_request_error", "payload too large");
       }
-      return errorResponse(413, { error: { message: "payload too large", type: "invalid_request_error" } });
+      return openaiError(413, "invalid_request_error", "payload too large");
     }
   }
 
@@ -912,33 +922,33 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
     // 文本已读入内存，但能省掉后续 JSON.parse 与 AI.run 的 CPU。length 是 UTF-16 码元数，
     // 对中文会低估 3 倍，但对超大 body 拦截仍有效（主防线是 content-length）。
     if (bodyText.length > MAX_BODY_BYTES) {
-      return errorResponse(413, { error: { message: "payload too large", type: "invalid_request_error" } });
+      return openaiError(413, "invalid_request_error", "payload too large");
     }
     try {
       body = JSON.parse(bodyText);
     } catch {
       // 坏 JSON 是客户端问题，应 400 而非 500
-      return errorResponse(400, { error: { message: "Invalid JSON", type: "invalid_request_error" } });
+      return openaiError(400, "invalid_request_error", "Invalid JSON");
     }
     // request.json() 对 "null" 返回 null 不抛错，解构 null 会抛 TypeError → 500，应 400
     if (!body || typeof body !== "object" || Array.isArray(body)) {
-      return errorResponse(400, { error: { message: "request body must be a JSON object", type: "invalid_request_error" } });
+      return openaiError(400, "invalid_request_error", "request body must be a JSON object");
     }
     try {
       const { model, messages, stream = false, stream_options } = body;
 
       // 简单的请求参数校验：model 必须是非空字符串（对象/数组是 truthy 会漏过 !model）
       if (typeof model !== "string" || !model || !messages || !Array.isArray(messages)) {
-        return errorResponse(400, { error: { message: "model and messages are required, messages must be an array", type: "invalid_request_error" } });
+        return openaiError(400, "invalid_request_error", "model and messages are required, messages must be an array");
       }
 
       // 检查是否需要返回 usage
       const includeUsage = stream_options?.include_usage === true;
 
-      // messages 数组本身已校验为数组，但元素可能为 null/原始值/嵌套数组，
-      // 过滤掉避免访问属性抛 TypeError → 500；嵌套数组会生成 role:undefined 的脏消息
+      // messages 数组本身已校验为数组，但元素可能为 null/原始值/嵌套数组/缺 role，
+      // 过滤掉避免访问属性抛 TypeError → 500 或生成 role:undefined 的脏消息
       const validMessages = messages.filter(
-        (m: any) => m && typeof m === "object" && !Array.isArray(m)
+        (m: any) => m && typeof m === "object" && !Array.isArray(m) && typeof m.role === "string"
       );
 
       // 一次 extractText 复用给 token 计数与 AI 调用，避免每个消息抽取两遍文本
@@ -962,7 +972,7 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
 
       // 过滤后消息为空（messages: [] 或全为非法元素）时，下游 Workers AI 会报 500，应 400
       if (!aiMessages.length) {
-        return errorResponse(400, { error: { message: "messages must not be empty", type: "invalid_request_error" } });
+        return openaiError(400, "invalid_request_error", "messages must not be empty");
       }
 
       // 透传采样参数与 tools（buildAIOptions 内部有值才带）；
@@ -1106,9 +1116,9 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
       } catch (e: any) {
         // 模型不存在 → 404（客户端报错更友好），其余兜底 500
         if (isModelNotFound(e)) {
-          return errorResponse(404, { error: { message: `Model '${body?.model}' not found`, type: "invalid_request_error" } });
+          return openaiError(404, "invalid_request_error", `Model '${body?.model}' not found`);
         }
-        return errorResponse(500, { error: { message: String(e?.message ?? e), type: "api_error" } });
+        return openaiError(500, "api_error", String(e?.message ?? e));
       }
     }
 
@@ -1133,7 +1143,5 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
     if (url.pathname.startsWith("/v1/messages")) {
       return anthropicError(404, "not_found_error", `Not Found: ${url.pathname}`);
     }
-    return errorResponse(404, {
-      error: { message: `Not Found: ${url.pathname}`, type: "invalid_request_error" },
-    });
+    return openaiError(404, "invalid_request_error", `Not Found: ${url.pathname}`);
 }
