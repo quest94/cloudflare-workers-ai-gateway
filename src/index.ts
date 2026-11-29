@@ -33,7 +33,9 @@ async function parseSSEChunks(
   const decoder = new TextDecoder();
   let buffer = "";
   for await (const chunk of rawChunks) {
-    const raw = typeof chunk === "string" ? chunk : decoder.decode(chunk);
+    // stream: true —— 跨 chunk 的多字节 UTF-8 字符（如中文 3 字节）由 decoder 内部缓存续接，
+    // 否则字符恰好被拆在 chunk 边界会解码成 U+FFFD 乱码
+    const raw = typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true });
     buffer += raw;
     const lines = buffer.split("\n");
     buffer = lines.pop() || "";
@@ -50,6 +52,25 @@ async function parseSSEChunks(
         if (text && onText(text) === false) return;
       } catch {
         // 忽略非 JSON 行
+      }
+    }
+  }
+  // flush decoder 内部缓存的多字节残尾（正常流不会有多余字节，防御性收尾）
+  const tail = decoder.decode();
+  if (tail) buffer += tail;
+  // 上游结束时 buffer 里可能还留最后一行（流末尾无换行符时），补处理避免丢最后一段输出
+  if (buffer) {
+    const trimmed = buffer.trim();
+    if (trimmed && !trimmed.startsWith(":") && trimmed !== "data: [DONE]") {
+      const data = trimmed.replace(/^data:\s*/, "");
+      if (data) {
+        try {
+          const parsed = JSON.parse(data) as { response?: string; response_text?: string };
+          const text = parsed.response ?? parsed.response_text ?? "";
+          if (text && onText(text) === false) return;
+        } catch {
+          // 忽略非 JSON 行
+        }
       }
     }
   }
@@ -159,6 +180,13 @@ function buildAIOptions(body: any, messages: { role: string; content: string }[]
   if (typeof body.max_tokens === "number") options.max_tokens = body.max_tokens;
   if (typeof body.temperature === "number") options.temperature = body.temperature;
   return options;
+}
+
+// 判断是否为"模型不存在"类错误：Workers AI 对无效 model 抛错时 message 带相关字样。
+// 这类错误应映射为 404 而非 500，客户端（OpenAI SDK / Claude Code）的重试与报错展示更友好。
+function isModelNotFound(e: any): boolean {
+  const msg = String(e?.message ?? e).toLowerCase();
+  return /model.*(not found|not exist|invalid|no such)|no such model|unknown model/.test(msg);
 }
 
 // 统一错误响应：OpenAI 分支用 {error:{message}}，Anthropic 分支用 {type:"error"}
@@ -498,7 +526,7 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
     if (url.pathname === "/v1/chat/completions" && request.method === "POST") {
       let body: any;
       try {
-        body = await request.json<any>();
+        body = await request.json() as any;
       } catch {
         // 坏 JSON 是客户端问题，应 400 而非 500
         return errorResponse(400, { error: { message: "Invalid JSON" } });
@@ -625,6 +653,10 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
         }
 
       } catch (e: any) {
+        // 模型不存在 → 404（客户端报错更友好），其余兜底 500
+        if (isModelNotFound(e)) {
+          return errorResponse(404, { error: { message: `Model '${body?.model}' not found` } });
+        }
         return errorResponse(500, { error: { message: String(e?.message ?? e) } });
       }
     }
@@ -634,6 +666,14 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
       try {
         return await handleMessages(request, env);
       } catch (e: any) {
+        // 模型不存在 → Anthropic 语义的 not_found_error / 404，
+        // Claude Code 会显示 "model not found" 而非笼统的 "api_error"
+        if (isModelNotFound(e)) {
+          return errorResponse(404, {
+            type: "error",
+            error: { type: "not_found_error", message: `model: ${e?.message ?? e}` },
+          });
+        }
         // 兜底：模型不存在 / Workers AI 内部错误等，返回 Anthropic 格式错误而非裸 500
         return errorResponse(500, {
           type: "error",
