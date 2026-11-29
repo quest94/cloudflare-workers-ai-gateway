@@ -17,6 +17,15 @@ function estimateTokens(text: string): number {
   return Math.ceil(cjk + nonCjk * 0.25);
 }
 
+// 恒时比较 API key，避免逐字符短路比较的时序侧信道。
+// 长度不同直接返回 false（仅泄露长度，不泄露内容）。
+function safeEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
 async function parseSSEChunks(
   rawChunks: AsyncIterable<string | Uint8Array>,
   onText: (text: string) => boolean | void
@@ -104,20 +113,39 @@ function streamAIAsSSE(
 
   return new Response(responseStream, {
     headers: {
+      // CORS 头由入口 fetch 统一补，此处不再重复设置
       "Content-Type": "text/event-stream; charset=utf-8",
       "Cache-Control": "no-cache, no-transform",
-      "Access-Control-Allow-Origin": "*",
       "X-Accel-Buffering": "no",
     },
   });
 }
 
-// 非流式聚合：消费 Workers AI SSE 流，拼出完整文本
-async function collectFullText(aiResponse: AsyncIterable<string | Uint8Array>): Promise<string> {
+// 非流式聚合：消费 Workers AI SSE 流，拼出完整文本。
+// 超时兜底：上游挂起时 Promise.race 抛错，同时终止上游迭代器（Workers AI 按 CPU 时间计费）。
+async function collectFullText(
+  aiResponse: AsyncIterable<string | Uint8Array>,
+  timeoutMs = 60_000
+): Promise<string> {
   let fullText = "";
-  await parseSSEChunks(aiResponse, (text) => {
+  const consume = parseSSEChunks(aiResponse, (text) => {
     fullText += text;
   });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error(`Workers AI stream timed out after ${timeoutMs}ms`)),
+      timeoutMs
+    );
+  });
+  try {
+    await Promise.race([consume, timeout]);
+  } catch (e) {
+    (aiResponse as any)?.return?.();
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
   return fullText;
 }
 
@@ -222,6 +250,9 @@ async function proxyToAnthropic(
     }
   }
   responseHeaders.set("Access-Control-Allow-Origin", "*");
+  // 让浏览器 JS 能读到这些排障 / 限流头，否则 CORS 下对 JS 不可见
+  responseHeaders.set("Access-Control-Expose-Headers",
+    "request-id, retry-after, x-should-retry, anthropic-ratelimit-unified-*");
 
   return new Response(resp.body, {
     status: resp.status,
@@ -353,7 +384,6 @@ async function handleMessagesViaWorkersAI(env: Env, body: any): Promise<Response
     return new Response(JSON.stringify(responseData), {
       headers: {
         "Content-Type": "application/json; charset=utf-8",
-        "Access-Control-Allow-Origin": "*",
       },
     });
   }
@@ -391,13 +421,20 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
       const apiKey =
         request.headers.get("Authorization")?.replace(/^Bearer\s+/, "") ??
         request.headers.get("x-api-key");
-      if (apiKey !== env.API_KEY) {
+      if (!apiKey || !safeEqual(apiKey, env.API_KEY)) {
+        // 错误格式按接口区分：/v1/messages 的客户端期待 Anthropic 错误结构
+        if (url.pathname === "/v1/messages") {
+          return errorResponse(401, {
+            type: "error",
+            error: { type: "authentication_error", message: "Incorrect API key" },
+          });
+        }
         return errorResponse(401, { error: { message: "Incorrect API key" } });
       }
     }
 
     // 1. 模型列表接口 (OpenAI 兼容)
-    if (url.pathname === "/v1/models") {
+    if (url.pathname === "/v1/models" && request.method === "GET") {
       const models = {
         object: "list",
         data: [
@@ -459,8 +496,14 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
 
     // 2. 文本生成接口
     if (url.pathname === "/v1/chat/completions" && request.method === "POST") {
+      let body: any;
       try {
-        const body = await request.json<any>();
+        body = await request.json<any>();
+      } catch {
+        // 坏 JSON 是客户端问题，应 400 而非 500
+        return errorResponse(400, { error: { message: "Invalid JSON" } });
+      }
+      try {
         const { model, messages, stream = false, stream_options } = body;
 
         // 简单的请求参数校验
@@ -577,7 +620,6 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
           return new Response(JSON.stringify(responseData), {
             headers: {
               "Content-Type": "application/json; charset=utf-8",
-              "Access-Control-Allow-Origin": "*",
             },
           });
         }
