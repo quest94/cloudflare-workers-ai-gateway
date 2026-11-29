@@ -2,9 +2,15 @@
 
 export interface Env {
   AI: Ai;
-  API_KEY: string;
-  ANTHROPIC_API_KEY: string;
+  // 两者均为 secret，未设置时运行时是 undefined，故声明为可选
+  API_KEY?: string;
+  ANTHROPIC_API_KEY?: string;
 }
+
+// 心跳间隔：静默超过该时长补发心跳防客户端超时
+const HEARTBEAT_MS = 15_000;
+// 流式兜底：静默超过该时长视为上游挂死，发 error 事件并终止流
+const STALL_TIMEOUT_MS = 300_000;
 
 // 启发式 token 估算（中日韩字符约 1 token，其他字符 0.25 token）
 function estimateTokens(text: string): number {
@@ -104,15 +110,34 @@ function streamAIAsSSE(
       let lastActivity = Date.now();
       // 心跳 timer 只建一次：静默超过 15 秒才补发心跳，避免逐 chunk 重建 timer
       const heartbeat = setInterval(() => {
-        if (Date.now() - lastActivity >= 15000) hooks.heartbeat(send);
-      }, 15000);
+        if (Date.now() - lastActivity >= HEARTBEAT_MS) hooks.heartbeat(send);
+      }, HEARTBEAT_MS);
       const stopHeartbeat = () => clearInterval(heartbeat);
+
+      // 兜底：静默超过 STALL_TIMEOUT_MS 视为上游挂死（心跳只会让连接一直空转），
+      // 发协议内 error 事件并终止流，客户端可以据此重试
+      let stallTimer: ReturnType<typeof setTimeout> | undefined;
+      const armStall = () => {
+        clearTimeout(stallTimer);
+        stallTimer = setTimeout(() => {
+          if (cancelled) return;
+          hooks.onError(new Error(`Workers AI stream stalled for over ${STALL_TIMEOUT_MS}ms`), send);
+          // 置位 cancelled：阻止后续 onDone / onText 再写入已关闭的流
+          cancelled = true;
+          stopHeartbeat();
+          (aiResponse as any)?.return?.();
+          // close 抛 TypeError 说明流已被客户端取消，静默吞掉
+          try { controller.close(); } catch { /* 流已被客户端取消 */ }
+        }, STALL_TIMEOUT_MS);
+      };
+      armStall();
 
       try {
         hooks.onStart?.(send);
         await parseSSEChunks(aiResponse, (text) => {
           if (cancelled) return false; // 客户端已断开，停止消费剩余输出
           lastActivity = Date.now();
+          armStall(); // 收到输出说明上游活着，重置挂死兜底计时
           hooks.onText(text, send);
         });
         if (!cancelled) hooks.onDone(send);
@@ -120,6 +145,7 @@ function streamAIAsSSE(
         hooks.onError(e, send);
       } finally {
         stopHeartbeat();
+        clearTimeout(stallTimer);
         // cancel() 之后 close 会抛 TypeError，静默吞掉即可
         try { controller.close(); } catch { /* 流已被客户端取消 */ }
       }
@@ -143,24 +169,30 @@ function streamAIAsSSE(
 }
 
 // 非流式聚合：消费 Workers AI SSE 流，拼出完整文本。
-// 超时兜底：上游挂起时 Promise.race 抛错，同时终止上游迭代器（Workers AI 按 CPU 时间计费）。
+// 超时兜底：空闲超过 idleMs（自上次收到文本起算）才判挂起，长生成不会被误杀；
+// 触发时抛错并终止上游迭代器（Workers AI 按 CPU 时间计费）。
 async function collectFullText(
   aiResponse: AsyncIterable<string | Uint8Array>,
-  timeoutMs = 60_000
+  idleMs = 60_000
 ): Promise<string> {
   let fullText = "";
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onIdle: () => void = () => {};
+  const armIdleTimer = () => {
+    clearTimeout(timer);
+    timer = setTimeout(onIdle, idleMs);
+  };
+  const timedOut = new Promise<never>((_, reject) => {
+    onIdle = () => reject(new Error(`Workers AI stream idle for over ${idleMs}ms`));
+  });
   const consume = parseSSEChunks(aiResponse, (text) => {
     fullText += text;
+    // 每收到一段文本重置计时：真正的"挂起"才超时，正常慢速生成不中断
+    armIdleTimer();
   });
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(
-      () => reject(new Error(`Workers AI stream timed out after ${timeoutMs}ms`)),
-      timeoutMs
-    );
-  });
+  armIdleTimer();
   try {
-    await Promise.race([consume, timeout]);
+    await Promise.race([consume, timedOut]);
   } catch (e) {
     (aiResponse as any)?.return?.();
     throw e;
@@ -171,14 +203,27 @@ async function collectFullText(
 }
 
 // 构造 Workers AI 调用参数：采样参数有值才带，避免 undefined 覆盖默认行为。
+// tools 仅 Anthropic 分支透传（OpenAI 分支的 tools 结构不同，暂不支持）；
+// 不支持工具调用的模型会自然报错，比静默丢弃好——客户端至少能看到失败原因。
 // OpenAI / Anthropic 两个转换分支共用。
-function buildAIOptions(body: any, messages: { role: string; content: string }[]) {
-  const options: { messages: typeof messages; stream: boolean; max_tokens?: number; temperature?: number } = {
+function buildAIOptions(
+  body: any,
+  messages: { role: string; content: string }[],
+  extra?: { tools?: unknown }
+) {
+  const options: {
+    messages: typeof messages;
+    stream: boolean;
+    max_tokens?: number;
+    temperature?: number;
+    tools?: unknown;
+  } = {
     messages,
     stream: true, // 始终流式接收 Workers AI，再按客户端需求转换
   };
   if (typeof body.max_tokens === "number") options.max_tokens = body.max_tokens;
   if (typeof body.temperature === "number") options.temperature = body.temperature;
+  if (extra?.tools !== undefined) options.tools = extra.tools;
   return options;
 }
 
@@ -315,7 +360,8 @@ async function handleMessagesViaWorkersAI(env: Env, body: any): Promise<Response
       content = m.content
         .map((c: any) => {
           if (c.type === "text") return c.text ?? "";
-          if (c.type === "tool_use") return JSON.stringify(c.input ?? {});
+          // 保留工具名：裸 JSON 无头无尾，模型无从知道这是什么调用
+          if (c.type === "tool_use") return `Tool call: ${c.name ?? "unknown"}(${JSON.stringify(c.input ?? {})})`;
           if (c.type === "tool_result") {
             // tool_result.content 可能是 string 或 [{type:"text",text}]（Claude Code 常用数组形式）
             if (typeof c.content === "string") return c.content;
@@ -337,7 +383,7 @@ async function handleMessagesViaWorkersAI(env: Env, body: any): Promise<Response
     0
   );
 
-  const aiOptions = buildAIOptions(body, aiMessages);
+  const aiOptions = buildAIOptions(body, aiMessages, { tools: body.tools });
 
   // 始终流式接收 Workers AI，再按客户端需求转换
   // @ts-ignore
@@ -444,6 +490,8 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
           "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
           "Access-Control-Allow-Headers":
             "Content-Type, Authorization, anthropic-beta, anthropic-version, anthropic-workspace-id, x-api-key",
+        // 允许浏览器缓存预检结果一天，免去每次请求前的额外 OPTIONS 往返
+        "Access-Control-Max-Age": "86400",
         },
       });
     }
@@ -688,5 +736,7 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
     }
 
     // 健康检查已在 handleRequest 开头（鉴权之前）处理
-    return new Response("Not Found", { status: 404 });
+    return errorResponse(404, {
+      error: { message: `Not Found: ${url.pathname}` },
+    });
 }
