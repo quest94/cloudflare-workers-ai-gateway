@@ -402,37 +402,37 @@ export async function collectFullText(
 ): Promise<{ text: string; toolCalls: AccumulatedToolCall[] }> {
   let fullText = "";
   const toolCallStore: AccumulatedToolCall[] = [];
-  let timer: ReturnType<typeof setTimeout> | undefined;
+  let lastActivity = Date.now();
+  // 与流式分支对齐：1s tick 采样 lastActivity 判挂起，取代「每 chunk 重建 setTimeout」，
+  // 免高频 chunk 下的 clearTimeout/setTimeout；1s 采样抖动对 300s 阈值可忽略
   let onIdle: () => void = () => {};
-  const armIdleTimer = () => {
-    clearTimeout(timer);
-    timer = setTimeout(onIdle, idleMs);
-  };
   const timedOut = new Promise<never>((_, reject) => {
     onIdle = () => reject(new Error(`Workers AI stream idle for over ${idleMs}ms`));
   });
+  const tick = setInterval(() => {
+    if (Date.now() - lastActivity >= idleMs) onIdle();
+  }, 1_000);
   const consume = parseSSEChunks(
     aiResponse,
     (text) => {
       fullText += text;
-      // 每收到一段文本重置计时：真正的"挂起"才超时，正常慢速生成不中断
-      armIdleTimer();
+      // 每收到一段文本刷新活动时间：真正的"挂起"才超时，正常慢速生成不中断
+      lastActivity = Date.now();
     },
     (toolCalls) => {
       accumulateToolCalls(toolCallStore, toolCalls);
-      armIdleTimer();
+      lastActivity = Date.now();
     }
   );
   // 提前挂空 catch：超时分支下 consume 若后续再 reject 会成为 unhandled rejection
   consume.catch(() => {});
-  armIdleTimer();
   try {
     await Promise.race([consume, timedOut]);
   } catch (e) {
     safeReturn(aiResponse);
     throw e;
   } finally {
-    clearTimeout(timer);
+    clearInterval(tick);
   }
   return { text: fullText, toolCalls: validToolCalls(toolCallStore) };
 }
@@ -497,6 +497,12 @@ export function errorResponse(
   });
 }
 
+// Anthropic 错误响应快捷构造：统一 {type:"error", error:{type,message}} 结构，
+// 免去 handleMessages / proxyToAnthropic / handleRequest 里反复手写嵌套对象
+function anthropicError(status: number, type: string, message: string): Response {
+  return errorResponse(status, { type: "error", error: { type, message } });
+}
+
 // ===== Anthropic Messages 兼容接口：按模型 ID 分流 =====
 // @cf/* 模型走 Workers AI 转换；其余（claude-* 等）透传到 api.anthropic.com。
 // 透传分支保留 anthropic-beta / safeguards / safeguard_results，使 Claude Code
@@ -507,43 +513,28 @@ export async function handleMessages(request: Request, env: Env): Promise<Respon
   const bodyText = await request.text();
   // chunked 无 content-length 时前面的 content-length 拦截会漏过，这里补一道防御性检查
   if (bodyText.length > MAX_BODY_BYTES) {
-    return errorResponse(413, {
-      type: "error",
-      error: { type: "invalid_request_error", message: "payload too large" },
-    });
+    return anthropicError(413, "invalid_request_error", "payload too large");
   }
   let body: any;
   try {
     body = JSON.parse(bodyText);
   } catch {
-    return errorResponse(400, {
-      type: "error",
-      error: { type: "invalid_request_error", message: "Invalid JSON" },
-    });
+    return anthropicError(400, "invalid_request_error", "Invalid JSON");
   }
   // JSON.parse("null") 会返回 null 不抛错，需显式拦截非对象 body，避免下面访问属性抛 TypeError
   if (!body || typeof body !== "object" || Array.isArray(body)) {
-    return errorResponse(400, {
-      type: "error",
-      error: { type: "invalid_request_error", message: "request body must be a JSON object" },
-    });
+    return anthropicError(400, "invalid_request_error", "request body must be a JSON object");
   }
 
   const model = typeof body.model === "string" ? body.model : "";
   // 透传前先校验 model：缺失或非字符串时直接 400，省一次注定失败的上游往返
   if (!model) {
-    return errorResponse(400, {
-      type: "error",
-      error: { type: "invalid_request_error", message: "model is required" },
-    });
+    return anthropicError(400, "invalid_request_error", "model is required");
   }
   if (model.startsWith("@cf/")) {
     // 转换分支需要遍历 body.messages；非数组会在 for...of 抛 TypeError → 500，应 400
     if (!Array.isArray(body.messages)) {
-      return errorResponse(400, {
-        type: "error",
-        error: { type: "invalid_request_error", message: "messages must be an array" },
-      });
+      return anthropicError(400, "invalid_request_error", "messages must be an array");
     }
     return handleMessagesViaWorkersAI(env, body);
   }
@@ -557,10 +548,7 @@ export async function proxyToAnthropic(
   bodyText: string
 ): Promise<Response> {
   if (!env.ANTHROPIC_API_KEY) {
-    return errorResponse(503, {
-      type: "error",
-      error: { type: "configuration_error", message: "ANTHROPIC_API_KEY not set" },
-    });
+    return anthropicError(503, "configuration_error", "ANTHROPIC_API_KEY not set");
   }
 
   const url = new URL(request.url);
@@ -604,10 +592,7 @@ export async function proxyToAnthropic(
     // 提前返回 / 抛错路径才移除监听；成功路径保留，见 finally 注释
     request.signal.removeEventListener("abort", onClientAbort);
     if (connectTimedOut) {
-      return errorResponse(504, {
-        type: "error",
-        error: { type: "api_error", message: `Anthropic upstream connect timeout after ${CONNECT_TIMEOUT_MS}ms` },
-      });
+      return anthropicError(504, "api_error", `Anthropic upstream connect timeout after ${CONNECT_TIMEOUT_MS}ms`);
     }
     throw e;
   } finally {
@@ -619,10 +604,7 @@ export async function proxyToAnthropic(
 
   if (!resp.ok && !resp.body) {
     // 拿不到响应体时避免空 200 兜底（正常不会发生，防御性）
-    return errorResponse(502, {
-      type: "error",
-      error: { type: "api_error", message: `Anthropic upstream returned ${resp.status}` },
-    });
+    return anthropicError(502, "api_error", `Anthropic upstream returned ${resp.status}`);
   }
 
   // 透传响应：body（含 safeguard_results）原样转发，流式逐块不缓冲；
@@ -664,15 +646,9 @@ export async function handleMessagesViaWorkersAI(env: Env, body: any): Promise<R
   // Anthropic system 可能是 string 或 [{type:"text",text}]
   const aiMessages: { role: string; content: string }[] = [];
   if (body.system) {
-    const sysText =
-      typeof body.system === "string"
-        ? body.system
-        : Array.isArray(body.system)
-          ? body.system
-              .filter((s: any) => s && s.type === "text")
-              .map((s: any) => (typeof s.text === "string" ? s.text : ""))
-              .join("\n")
-          : "";
+    // system 复用 extractText：string 直返，数组只抽 type=text 且 text 为字符串的片段，
+    // 非字符串 text 整项丢弃，与 /v1/chat/completions 的 content 抽取语义一致
+    const sysText = extractText(body.system);
     if (sysText) aiMessages.push({ role: "system", content: sysText });
   }
 
@@ -712,10 +688,7 @@ export async function handleMessagesViaWorkersAI(env: Env, body: any): Promise<R
 
   // 过滤后消息为空（messages: [] 或无 system）时，下游 Workers AI 会报 500，应 400
   if (!aiMessages.length) {
-    return errorResponse(400, {
-      type: "error",
-      error: { type: "invalid_request_error", message: "messages must not be empty" },
-    });
+    return anthropicError(400, "invalid_request_error", "messages must not be empty");
   }
 
   const aiOptions = buildAIOptions(
@@ -906,10 +879,7 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
     if (!apiKey || !safeEqual(apiKey, env.ACCESS_API_KEY)) {
       // 错误格式按接口区分：/v1/messages 的客户端期待 Anthropic 错误结构
       if (url.pathname === "/v1/messages") {
-        return errorResponse(401, {
-          type: "error",
-          error: { type: "authentication_error", message: "Incorrect API key" },
-        });
+        return anthropicError(401, "authentication_error", "Incorrect API key");
       }
       return errorResponse(401, { error: { message: "Incorrect API key", type: "invalid_request_error" } });
     }
@@ -921,10 +891,7 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
     const len = Number(request.headers.get("content-length"));
     if (Number.isFinite(len) && len > MAX_BODY_BYTES) {
       if (url.pathname === "/v1/messages") {
-        return errorResponse(413, {
-          type: "error",
-          error: { type: "invalid_request_error", message: "payload too large" },
-        });
+        return anthropicError(413, "invalid_request_error", "payload too large");
       }
       return errorResponse(413, { error: { message: "payload too large", type: "invalid_request_error" } });
     }
@@ -1153,16 +1120,10 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
         // 模型不存在 → Anthropic 语义的 not_found_error / 404，
         // Claude Code 会显示 "model not found" 而非笼统的 "api_error"
         if (isModelNotFound(e)) {
-          return errorResponse(404, {
-            type: "error",
-            error: { type: "not_found_error", message: `model: ${e?.message ?? e}` },
-          });
+          return anthropicError(404, "not_found_error", `model: ${e?.message ?? e}`);
         }
         // 兜底：模型不存在 / Workers AI 内部错误等，返回 Anthropic 格式错误而非裸 500
-        return errorResponse(500, {
-          type: "error",
-          error: { type: "api_error", message: String(e.message ?? e) },
-        });
+        return anthropicError(500, "api_error", String(e.message ?? e));
       }
     }
 
@@ -1170,10 +1131,7 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
     // Anthropic 路径的错误用 Anthropic 格式（如 /v1/messages 的 GET 探测），
     // 其余路径沿用 OpenAI 格式
     if (url.pathname.startsWith("/v1/messages")) {
-      return errorResponse(404, {
-        type: "error",
-        error: { type: "not_found_error", message: `Not Found: ${url.pathname}` },
-      });
+      return anthropicError(404, "not_found_error", `Not Found: ${url.pathname}`);
     }
     return errorResponse(404, {
       error: { message: `Not Found: ${url.pathname}`, type: "invalid_request_error" },

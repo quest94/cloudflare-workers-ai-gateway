@@ -34,6 +34,8 @@ npm run test:watch         # 测试监听模式
 - 模拟 Anthropic 透传：用 `vi.stubGlobal("fetch", ...)` 拦截 `proxyToAnthropic` 里的上游 `fetch`，断言转发目标 URL、`x-api-key`、`anthropic-beta` 头与 body 原样透传。
 - `handleRequest` / `handleMessages` 返回的是标准 `Response`，断言时直接 `resp.json()` / `resp.text()`；流式分支断言返回体里包含对应的事件名（如 `event: message_start`）。
 - `tsconfig.json` 的 `include` 只有 `["src"]`，故 `tsc --noEmit` 不检查 `test/`；测试文件由 vitest 的 esbuild 转译运行，改 `src/index.ts` 的导出签名时若影响测试，`npm test` 会即时暴露。
+- CI 同时跑 `npx tsc --noEmit`（类型检查）与 `npm test`（测试）——vitest 的 esbuild 转换不校验类型，只跑测试会漏掉 `src/index.ts` 的类型错误。
+- Anthropic 错误响应统一走 `anthropicError(status, type, message)` helper，不要再手写 `errorResponse(status, { type: "error", error: { type, message } })` 嵌套对象。
 
 本地鉴权：在 `.dev.vars`（已被 `.gitignore` 忽略）中设置 `ACCESS_API_KEY=...`（网关自身鉴权）、`ANTHROPIC_API_KEY=...`（透传 Anthropic 用的统一凭证）；线上用 `npx wrangler secret put ACCESS_API_KEY` / `npx wrangler secret put ANTHROPIC_API_KEY`。不要把它们写进 `wrangler.jsonc` 的 `vars`。
 
