@@ -72,15 +72,14 @@ describe("extractText", () => {
   });
 
   it("数组只抽取 type=text 且 text 为字符串的片段", () => {
-    // 注意：非字符串 text（如 42）的项通过 filter 后在 join 中留下空段 → 尾部多一个 \n
     expect(
       extractText([
         { type: "text", text: "a" },
         { type: "image_url", image_url: {} },
         { type: "text", text: "b" },
-        { type: "text", text: 42 }, // 非字符串 text 被映射为空串，但留下空段
+        { type: "text", text: 42 }, // 非字符串 text 整项丢弃
       ])
-    ).toBe("a\nb\n");
+    ).toBe("a\nb");
   });
 
   it("纯字符串 text 数组无尾部换行", () => {

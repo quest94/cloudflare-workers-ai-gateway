@@ -91,14 +91,15 @@ export function estimateTokens(text: string): number {
 }
 
 // 从 OpenAI / Anthropic 的 content 字段抽取文本：string 直返，
-// 数组形式只取 type === "text" 的片段拼接（多模态 content 中的图片等被忽略）
+// 数组形式只取 type === "text" 且 text 为 string 的片段拼接（多模态 content 中的图片等被忽略）
 export function extractText(content: any): string {
   if (typeof content === "string") return content;
   if (Array.isArray(content))
     return content
-      .filter((c: any) => c?.type === "text")
-      // 只取 string 类型的 text：数字/对象会被 join 隐式转成 "[object Object]" 混入文本
-      .map((c: any) => (typeof c?.text === "string" ? c.text : ""))
+      // 非字符串 text（数字/对象）整项丢弃：否则会被 join 隐式转成 "[object Object]"
+      // 或留下空段造成尾部多余换行
+      .filter((c: any) => c?.type === "text" && typeof c?.text === "string")
+      .map((c: any) => c.text)
       .join("\n");
   return "";
 }
