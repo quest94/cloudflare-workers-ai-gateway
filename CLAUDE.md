@@ -4,11 +4,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 项目性质
 
-这是一个**Cloudflare Workers AI 兼容 OpenAI 接口格式的转换器**，也就是一个用来**兼容 OpenAI 的 Cloudflare Workers AI 网关**
+这是一个**Cloudflare Workers AI 网关**，把前端请求转换成 Workers AI 调用，并按 OpenAI / Anthropic Messages 兼容格式返回。
 
-主要功能是：把 OpenAPI 格式的前端请求转换成 Cloudflare Workers AI 的请求，把 `POST /v1/chat/completions` 请求转发给 Cloudflare 的 Workers AI，并按 OpenAI 的流式/非流式格式返回。
-
-关键判断：`wrangler.jsonc` 的 `main` 指向 `src/index.ts`，这是一个直接用 `fetch` 手写路由的 Worker，**没有挂载 Hono/chanfana**。仓库里的 `src/endpoints/`（tasks、dummy）、`src/types.ts`、`migrations/`、`tests/` 是模板遗留物，与当前网关入口无连接。修改 API 行为时只看 `src/index.ts`。
+关键判断：`wrangler.jsonc` 的 `main` 指向 `src/index.ts`，这是一个直接用 `fetch` 手写路由的 Worker，**没有 Hono/chanfana，也没有 D1 binding**。整个项目只有这一个源文件，修改 API 行为只看 `src/index.ts`。
 
 ## 两类接口
 
@@ -21,21 +19,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ```bash
 npm install                # 安装依赖
-npm run dev                # 本地开发（脚本内部调用 pnpm seedLocalDb，需先装 pnpm）
-npm run deploy             # 部署；predeploy 会先执行 D1 远端迁移
+npm run dev                # 本地开发（直接 wrangler dev）
+npm run deploy             # 部署
 npm run cf-typegen         # 重新生成 worker-configuration.d.ts（不要手改该文件）
-npm run schema             # 仅对模板的 chanfana 路由有意义，当前入口不适用
-npm run test               # 先 wrangler deploy --dry-run 做构建校验，再跑 Vitest
 ```
-
-跑单个测试文件 / 单个用例：
-
-```bash
-npx vitest run --config tests/vitest.config.mts tests/integration/tasks.test.ts
-npx vitest run --config tests/vitest.config.mts -t "should create a new task"
-```
-
-注意：`tests/` 断言的是模板的 `/tasks`、`/dummy` 路由，而当前入口 `src/index.ts` 不提供这些路由，因此现有集成测试与当前网关不匹配。
 
 本地鉴权：在 `.dev.vars`（已被 `.gitignore` 忽略）中设置 `API_KEY=...`（网关自身鉴权）、`ANTHROPIC_API_KEY=...`（透传 Anthropic 用的统一凭证）；线上用 `npx wrangler secret put API_KEY` / `npx wrangler secret put ANTHROPIC_API_KEY`。不要把它们写进 `wrangler.jsonc` 的 `vars`。
 
@@ -61,9 +48,9 @@ npx vitest run --config tests/vitest.config.mts -t "should create a new task"
 
 ## 容易踩的坑
 
-- `package.json` 的 `dev` 脚本**依赖 pnpm**，而 README / `package-lock.json` 用的是 npm；新增脚本时保持与现有工具一致，或在改动前统一包管理器。
-- 模板遗留的 D1 binding（`DB`，`predeploy` 会对其跑迁移）和 `AI` binding 都在 `wrangler.jsonc` 中；网关本身只使用 `AI`。
+- 包管理器统一用 npm：`package.json` 与 `package-lock.json` 均为 npm 产物，新增脚本时保持 npm 习惯。
+- `wrangler.jsonc` 只有 `AI` 一个 binding；网关本身不使用 D1。
 - 模型 ID 必须与 Workers AI 实际可用模型一致；新增/替换模型时同时更新 `/v1/models` 列表。
-- `src/index.ts` 自己声明了 `Env` 接口（含 `AI: Ai`、`API_KEY: string`、`ANTHROPIC_API_KEY: string`，分别对应 `wrangler.jsonc` 的 `ai.binding`、网关鉴权 secret、Anthropic 透传凭证 secret）；`src/types.ts` 中的 `Env` 只服务于未被引用的 chanfana 端点。
+- `src/index.ts` 自己声明了 `Env` 接口（含 `AI: Ai`、`API_KEY: string`、`ANTHROPIC_API_KEY: string`，分别对应 `wrangler.jsonc` 的 `ai.binding`、网关鉴权 secret、Anthropic 透传凭证 secret）。
 - SSE 解析已刻意避开 `JSON.parse` 直接消费流的方式，改动时保持“逐行 + 容错”的解析语义。
 - `GET /v1/models` 返回的 `created` 字段是硬编码的固定时间戳（`1677610602`），非动态生成；新增模型时沿用同一值即可，不必计算当前时间。

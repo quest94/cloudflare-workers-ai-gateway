@@ -10,9 +10,10 @@ export interface Env {
 function estimateTokens(text: string): number {
   if (!text) return 0;
   let tokens = 0;
-  const doubleByteRegex = /[一-龥ࠀ-一가-힯]/;
+  // CJK 统一表意文字 U+4E00–U+9FFF、日文假名 U+3040–U+30FF、韩文谚文 U+AC00–U+D7AF
+  const cjkRegex = /[一-鿿぀-ヿ가-힯]/;
   for (const char of text) {
-    tokens += doubleByteRegex.test(char) ? 1 : 0.25;
+    tokens += cjkRegex.test(char) ? 1 : 0.25;
   }
   return Math.ceil(tokens);
 }
@@ -388,25 +389,14 @@ export default {
         // 检查是否需要返回 usage
         const includeUsage = stream_options?.include_usage === true;
 
-        // 修正后的 token 估算函数（双字节1token，单字节0.25token）
-        const calculateTokens = (text: string) => {
-          if (!text) return 0;
-          let tokens = 0;
-          const doubleByteRegex = /[一-龥ࠀ-一가-힯]/;
-          for (const char of text) {
-            tokens += doubleByteRegex.test(char) ? 1 : 0.25;
-          }
-          return Math.ceil(tokens);
-        };
-
         let promptTokens = 0;
         for (const msg of messages) {
           if (typeof msg.content === "string") {
-            promptTokens += calculateTokens(msg.content);
+            promptTokens += estimateTokens(msg.content);
           } else if (Array.isArray(msg.content)) {
             for (const contentPart of msg.content) {
               if (contentPart.type === "text") {
-                promptTokens += calculateTokens(contentPart.text || "");
+                promptTokens += estimateTokens(contentPart.text || "");
               }
             }
           }
@@ -462,7 +452,7 @@ export default {
 
                 await parseSSEChunks(aiResponse as unknown as AsyncIterable<string | Uint8Array>, (text) => {
                   startHeartbeat();
-                  completionTokens += calculateTokens(text);
+                  completionTokens += estimateTokens(text);
 
                   const data = JSON.stringify({
                     id: `chatcmpl-${Date.now()}`,
@@ -532,7 +522,7 @@ export default {
             fullText += text;
           });
 
-          const completionTokens = calculateTokens(fullText);
+          const completionTokens = estimateTokens(fullText);
 
           const responseData = {
             id: `chatcmpl-${Date.now()}`,
