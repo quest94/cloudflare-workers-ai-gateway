@@ -68,5 +68,24 @@ npm run test:watch  # 测试监听模式
 
 ## 项目结构
 
-- `src/index.ts` — 网关全部逻辑：鉴权、CORS、路由、SSE 解析、OpenAI / Anthropic 格式转换
+```
+src/
+├── index.ts        # 入口 fetch（统一补 CORS）+ 路由 / 鉴权 / 404
+├── constants.ts    # 心跳 / stall / 连接超时等阈值、body 上限、CJK 正则
+├── env.ts          # Env 接口（AI binding + 鉴权 / Anthropic 凭证 secret）
+├── types.ts        # 共享类型（AccumulatedToolCall）
+├── models.json     # /v1/models 模型列表数据
+├── models.ts       # 模型列表预序列化导出（选型理由见注释）
+├── utils.ts        # token 估算 / 文本抽取 / 恒时比较 / 生成 ID 等
+├── errors.ts       # errorResponse / anthropicError / openaiError
+├── body.ts         # parseJsonBody（请求体解析，两接口共用）
+├── sse.ts          # Workers AI SSE 逐行容错解析
+├── stream.ts       # 工具调用累积、流式骨架、非流式聚合
+├── ai.ts           # AI 调用参数构造、Anthropic tools/tool_choice 转换
+├── messages.ts     # OpenAI / Anthropic 消息格式转 Workers AI 形态
+├── openai.ts       # /v1/chat/completions 处理
+└── anthropic.ts    # /v1/messages 分流、Anthropic 透传、Workers AI 转换
+```
+
 - `wrangler.jsonc` — Worker 配置（仅 `AI` 一个 binding）
+- `test/` — Vitest 测试，按模块拆分（`utils` / `stream` / `ai` / `messages` / `sse` / `body` / `integration`）
