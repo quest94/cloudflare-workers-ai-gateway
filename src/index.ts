@@ -913,14 +913,17 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
       // 检查是否需要返回 usage
       const includeUsage = stream_options?.include_usage === true;
 
+      // messages 数组本身已校验为数组，但元素可能为 null/原始值，过滤掉避免访问属性抛 TypeError → 500
+      const validMessages = messages.filter((m: any) => m && typeof m === "object");
+
       let promptTokens = 0;
-      for (const msg of messages) {
+      for (const msg of validMessages) {
         promptTokens += estimateTokens(extractText(msg.content));
       }
 
       // 透传采样参数与 tools（buildAIOptions 内部有值才带）；
       // OpenAI tools 格式正是 Workers AI / vLLM 期望的格式，直接透传
-      const aiOptions = buildAIOptions(body, messages.map((m: any) => ({
+      const aiOptions = buildAIOptions(body, validMessages.map((m: any) => ({
         role: m.role,
         content: extractText(m.content),
       })), {
