@@ -105,7 +105,7 @@ async function proxyToAnthropic(
     body: bodyText,
   });
 
-  const resp = await fetch(proxyReq);
+  const resp = await fetch(proxyReq, { signal: request.signal });
 
   // 透传响应：body（含 safeguard_results）原样转发，流式逐块不缓冲；
   // 保留 Claude Code 依赖的响应头（stall 检测 / 重试 / 用量展示）。
@@ -417,6 +417,10 @@ export default {
 
         if (stream) {
           // ===== 流式响应分支 =====
+          // 同一次 completion 的所有 chunk 共享同一个 id（OpenAI 规范）
+          const completionId = `chatcmpl-${Date.now().toString(36)}`;
+          // 每个文本 chunk 都要编码，只创建一个 encoder 复用
+          const enc = new TextEncoder();
           const responseStream = new ReadableStream({
             async start(controller) {
               let completionTokens = 0;
@@ -425,7 +429,7 @@ export default {
               const startHeartbeat = () => {
                 if (heartbeat) clearInterval(heartbeat);
                 heartbeat = setInterval(() => {
-                  controller.enqueue(new TextEncoder().encode(`: heartbeat\n\n`));
+                  controller.enqueue(enc.encode(`: heartbeat\n\n`));
                 }, 15000);
               };
 
@@ -439,13 +443,13 @@ export default {
               try {
                 // 发送初始块，带 role 防止客户端超时
                 const initialChunk = JSON.stringify({
-                  id: `chatcmpl-${Date.now()}`,
+                  id: completionId,
                   object: "chat.completion.chunk",
                   created: Math.floor(Date.now() / 1000),
                   model: model,
                   choices: [{ index: 0, delta: { role: "assistant", content: "" }, finish_reason: null }],
                 });
-                controller.enqueue(new TextEncoder().encode(`data: ${initialChunk}\n\n`));
+                controller.enqueue(enc.encode(`data: ${initialChunk}\n\n`));
 
                 // 启动心跳，防止首 token 冷启动超时
                 startHeartbeat();
@@ -455,29 +459,29 @@ export default {
                   completionTokens += estimateTokens(text);
 
                   const data = JSON.stringify({
-                    id: `chatcmpl-${Date.now()}`,
+                    id: completionId,
                     object: "chat.completion.chunk",
                     created: Math.floor(Date.now() / 1000),
                     model: model,
                     choices: [{ index: 0, delta: { content: text }, finish_reason: null }],
                   });
-                  controller.enqueue(new TextEncoder().encode(`data: ${data}\n\n`));
+                  controller.enqueue(enc.encode(`data: ${data}\n\n`));
                 });
 
                 // 无论是否请求 usage，都先发一个明确的 stop 收尾块
                 const stopChunk = JSON.stringify({
-                  id: `chatcmpl-${Date.now()}`,
+                  id: completionId,
                   object: "chat.completion.chunk",
                   created: Math.floor(Date.now() / 1000),
                   model,
                   choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
                 });
-                controller.enqueue(new TextEncoder().encode(`data: ${stopChunk}\n\n`));
+                controller.enqueue(enc.encode(`data: ${stopChunk}\n\n`));
 
                 // 根据客户端是否请求 include_usage，发送 usage 收尾块
                 if (includeUsage) {
                   const finalChunk = JSON.stringify({
-                    id: `chatcmpl-${Date.now()}`,
+                    id: completionId,
                     object: "chat.completion.chunk",
                     created: Math.floor(Date.now() / 1000),
                     model,
@@ -488,14 +492,14 @@ export default {
                       total_tokens: promptTokens + completionTokens,
                     },
                   });
-                  controller.enqueue(new TextEncoder().encode(`data: ${finalChunk}\n\n`));
+                  controller.enqueue(enc.encode(`data: ${finalChunk}\n\n`));
                 }
 
                 // 发送结束标记
-                controller.enqueue(new TextEncoder().encode(`data: [DONE]\n\n`));
+                controller.enqueue(enc.encode(`data: [DONE]\n\n`));
               } catch (e: any) {
                 controller.enqueue(
-                  new TextEncoder().encode(
+                  enc.encode(
                     `data: ${JSON.stringify({ error: String(e.message ?? e) })}\n\n`
                   )
                 );
@@ -564,7 +568,18 @@ export default {
 
     // 3. Anthropic Messages 兼容接口（按模型分流：@cf/* → Workers AI，其余 → Anthropic 透传）
     if (url.pathname === "/v1/messages" && request.method === "POST") {
-      return handleMessages(request, env);
+      try {
+        return await handleMessages(request, env);
+      } catch (e: any) {
+        // 兜底：模型不存在 / Workers AI 内部错误等，返回 Anthropic 格式错误而非裸 500
+        return new Response(
+          JSON.stringify({
+            type: "error",
+            error: { type: "api_error", message: String(e.message ?? e) },
+          }),
+          { status: 500, headers: { "Content-Type": "application/json" } }
+        );
+      }
     }
 
     // 健康检查
