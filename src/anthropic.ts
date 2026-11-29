@@ -4,7 +4,7 @@ import { anthropicError } from "./errors";
 import { buildAIOptions, convertAnthropicTools, convertAnthropicToolChoice, estimateToolTokens } from "./ai";
 import { accumulateToolCalls, validToolCalls, collectFullText, streamAIAsSSE } from "./stream";
 import { convertAnthropicMessages, estimatePromptTokens } from "./messages";
-import type { AccumulatedToolCall } from "./stream";
+import type { AccumulatedToolCall } from "./types";
 import type { Env } from "./env";
 
 // ===== Anthropic Messages 兼容接口：按模型 ID 分流 =====

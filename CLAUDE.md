@@ -15,6 +15,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 | `index.ts` | 入口 `default.fetch`（统一补 CORS）+ `handleRequest` 路由 / 鉴权 / 404 |
 | `constants.ts` | 时间阈值（心跳 / stall / 连接超时）、body 上限、CJK 正则 |
 | `env.ts` | `Env` 接口（AI binding + 两个 secret） |
+| `types.ts` | `AccumulatedToolCall` 等共享类型（最底层，被 stream/ai/openai/anthropic 引用） |
 | `models.json` | `/v1/models` 模型列表数据；`models.ts` 预序列化导出 `MODELS_JSON` |
 | `utils.ts` | `estimateTokens` / `extractText` / `safeEqual` / `genId` / `safeReturn` / `isModelNotFound` |
 | `errors.ts` | `errorResponse` / `anthropicError` / `openaiError` |
@@ -25,7 +26,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 | `openai.ts` | `handleChatCompletions`（`/v1/chat/completions`） |
 | `anthropic.ts` | `handleMessages` / `proxyToAnthropic` / `handleMessagesViaWorkersAI`（`/v1/messages`） |
 
-依赖方向自上而下：`index → openai/anthropic → ai/messages/stream → sse/utils/errors/constants`，无循环。
+依赖方向自上而下：`index → openai/anthropic → ai/messages/stream → sse/utils/errors/constants/types`，无循环。
 
 ## 两类接口
 

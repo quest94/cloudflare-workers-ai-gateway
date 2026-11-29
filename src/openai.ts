@@ -3,7 +3,7 @@ import { MAX_BODY_BYTES } from "./constants";
 import { openaiError } from "./errors";
 import { buildAIOptions, estimateToolTokens } from "./ai";
 import { accumulateToolCalls, validToolCalls, collectFullText, streamAIAsSSE } from "./stream";
-import type { AccumulatedToolCall } from "./stream";
+import type { AccumulatedToolCall } from "./types";
 import { convertOpenAIMessages, estimatePromptTokens } from "./messages";
 import type { Env } from "./env";
 

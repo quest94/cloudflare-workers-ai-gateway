@@ -1,16 +1,12 @@
 import { genId, safeReturn } from "./utils";
 import { STALL_TIMEOUT_MS, HEARTBEAT_MS } from "./constants";
 import { extractChunk, parseSSEChunks } from "./sse";
+import type { AccumulatedToolCall } from "./types";
 
 // ===== Workers AI 工具调用累积 =====
 // 流式 tool_calls 有两种可能形态：vLLM 式增量片段（每次只带 arguments 的一小段）
 // 与整段重发（每次携带完整 arguments）。判断规则：新片段若以已累积内容为前缀则视为
 // 整段重发直接替换，否则视为增量追加；无 index 但工具名变化时视为新的一次调用。
-export interface AccumulatedToolCall {
-  id: string;
-  name: string;
-  arguments: string;
-}
 
 // 累积流式 tool_calls，返回每个增量对应的槽位序号（供 OpenAI 输出补 index 用）。
 // 匹配已有调用的优先级：id > index > 名字（从后往前）。

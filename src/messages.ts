@@ -1,25 +1,23 @@
 import { estimateTokens, extractText } from "./utils";
-import type { AccumulatedToolCall } from "./stream";
 
 // OpenAI 分支：把原始 messages 转成 Workers AI 的 {role, content} 形态。
 // 抽出的文本同时供 token 计数与 AI 调用，避免每个消息抽取两遍文本。
 // assistant 的工具调用历史在 message.tool_calls 字段（此时 content 为 null），
 // 不补进文本会导致多轮工具调用上下文断裂——模型看不到自己上一轮调用了什么。
 export function convertOpenAIMessages(messages: any[]): { role: string; content: string }[] {
-  return messages
-    // 元素可能为 null/原始值/嵌套数组/缺 role（或空 role），过滤掉避免访问属性
-    // 抛 TypeError → 500 或生成 role:undefined / role:"" 的脏消息
-    .filter((m: any) => m && typeof m === "object" && !Array.isArray(m) && typeof m.role === "string" && m.role)
-    .map((m: any) => {
-      let content = extractText(m.content);
-      if (Array.isArray(m.tool_calls) && m.tool_calls.length) {
-        const calls = m.tool_calls
-          .map((tc: any) => `Tool call: ${tc?.function?.name ?? "unknown"}(${tc?.function?.arguments ?? ""})`)
-          .join("\n");
-        content = content ? `${content}\n${calls}` : calls;
-      }
-      return { role: m.role, content };
-    });
+  // 元素可能为 null/原始值/嵌套数组/缺 role（或空 role），过滤掉避免访问属性
+  // 抛 TypeError → 500 或生成 role:undefined / role:"" 的脏消息；flatMap 单趟合并过滤与映射
+  return messages.flatMap((m: any) => {
+    if (!(m && typeof m === "object" && !Array.isArray(m) && typeof m.role === "string" && m.role)) return [];
+    let content = extractText(m.content);
+    if (Array.isArray(m.tool_calls) && m.tool_calls.length) {
+      const calls = m.tool_calls
+        .map((tc: any) => `Tool call: ${tc?.function?.name ?? "unknown"}(${tc?.function?.arguments ?? ""})`)
+        .join("\n");
+      content = content ? `${content}\n${calls}` : calls;
+    }
+    return [{ role: m.role, content }];
+  });
 }
 
 // Anthropic 分支：把 Anthropic Messages 请求转成 Workers AI 的 {role, content} 形态。
@@ -77,5 +75,3 @@ export function convertAnthropicMessages(body: any): { role: string; content: st
 export function estimatePromptTokens(messages: { content: string }[]): number {
   return messages.reduce((sum: number, m) => sum + estimateTokens(m.content), 0);
 }
-
-export type { AccumulatedToolCall };

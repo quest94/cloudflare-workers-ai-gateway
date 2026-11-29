@@ -1,5 +1,5 @@
 import { estimateTokens } from "./utils";
-import type { AccumulatedToolCall } from "./stream";
+import type { AccumulatedToolCall } from "./types";
 
 // 工具调用 token 估算：无有效调用时为 0，避免 JSON.stringify([]) 把 "[]" 算成 1 token
 export function estimateToolTokens(tools: AccumulatedToolCall[]): number {
