@@ -1055,7 +1055,8 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
                   // 客户端 SDK 靠 id 归并同一调用的多个增量，undefined 会导致归并错误/丢失
                   id: toolCallStore[slot]?.id ?? tc?.id ?? genId("call"),
                   type: "function",
-                  function: { name: fn?.name, arguments: fn?.arguments },
+                  // 增量形态后续片段只带 arguments、不带 name，从槽位兜底，避免后续块缺 name
+                  function: { name: fn?.name ?? toolCallStore[slot]?.name, arguments: fn?.arguments },
                 };
               }),
             }, null));
