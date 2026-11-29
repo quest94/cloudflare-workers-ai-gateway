@@ -675,7 +675,9 @@ async function handleMessagesViaWorkersAI(env: Env, body: any): Promise<Response
             return `Tool call: ${typeof c.name === "string" && c.name ? c.name : "unknown"}(${JSON.stringify(c.input ?? {})})`;
           if (c.type === "tool_result") {
             // tool_result.content 可能是 string 或 [{type:"text",text}]（Claude Code 常用数组形式）
-            return extractText(c.content);
+            const text = extractText(c.content);
+            // is_error 标记工具执行失败，丢弃会导致模型误判调用成功、基于错误结果继续推理
+            return c.is_error === true ? `Tool error: ${text}` : text;
           }
           return "";
         })
