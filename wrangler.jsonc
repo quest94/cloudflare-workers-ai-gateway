@@ -3,6 +3,7 @@
   "main": "src/index.ts",
   "name": "workers-ai-gateway",
   "upload_source_maps": true,
+  "hide_source_maps": true,
   "observability": { "enabled": true },
   "ai": {
     "binding": "AI"

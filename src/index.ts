@@ -11,6 +11,12 @@ export interface Env {
 const HEARTBEAT_MS = 15_000;
 // 流式兜底：静默超过该时长视为上游挂死，发 error 事件并终止流
 const STALL_TIMEOUT_MS = 300_000;
+// 透传 Anthropic 的连接阶段超时：数秒内拿不到响应头视为连不上，避免 Worker 无限等待
+const CONNECT_TIMEOUT_MS = 30_000;
+
+// CJK 区间正则提到模块级：replace 对 global 正则会重置 lastIndex，共享安全，
+// 避免流式分支每个 chunk 都重建 RegExp 对象
+const CJK_RE = /[一-鿿぀-ヿ가-힯]/g;
 
 // 启发式 token 估算（中日韩字符约 1 token，其他字符 0.25 token）
 function estimateTokens(text: string): number {
@@ -18,7 +24,7 @@ function estimateTokens(text: string): number {
   // 一次扫描统计 CJK 字符数（U+4E00–U+9FFF 汉字、U+3040–U+30FF 假名、U+AC00–U+D7AF 谚文），
   // 其余按 0.25 token/UTF-16 码元估算。大 prompt 下逐字符正则会成为 CPU 热点，故整体扫描；
   // 用 replace 剔除 CJK 后按长度差计数，避免 match 为每个命中字符分配数组元素。
-  const nonCjk = text.replace(/[一-鿿぀-ヿ가-힯]/g, "").length;
+  const nonCjk = text.replace(CJK_RE, "").length;
   const cjk = text.length - nonCjk;
   return Math.ceil(cjk + nonCjk * 0.25);
 }
@@ -69,7 +75,10 @@ interface AccumulatedToolCall {
   arguments: string;
 }
 
-// 累积流式 tool_calls，返回每个增量对应的槽位序号（供 OpenAI 输出补 index 用）
+// 累积流式 tool_calls，返回每个增量对应的槽位序号（供 OpenAI 输出补 index 用）。
+// 匹配已有调用的优先级：id > index > 名字（从后往前）。
+//  - id 是 OpenAI 形态的稳定锚点，index 乱序时也能归并到正确调用；
+//  - 无 id 无 index 的 vLLM 形态用名字从后往前匹配，同名调用交替时不会误开新槽。
 function accumulateToolCalls(store: AccumulatedToolCall[], items: any[]): (number | undefined)[] {
   const slots: (number | undefined)[] = [];
   for (const item of items) {
@@ -80,18 +89,27 @@ function accumulateToolCalls(store: AccumulatedToolCall[], items: any[]): (numbe
     }
     const name = typeof fn.name === "string" && fn.name ? fn.name : undefined;
     const args = typeof fn.arguments === "string" ? fn.arguments : "";
-    let slot: number;
-    if (typeof item.index === "number") {
-      slot = item.index;
-    } else {
-      const last = store[store.length - 1];
-      // 无 index：工具名变化说明是新的调用开新槽位；名字相同或缺省则续写同一调用
-      slot = last && (!name || !last.name || last.name === name) ? store.length - 1 : store.length;
+    const id = typeof item.id === "string" && item.id ? item.id : undefined;
+
+    let slot = -1;
+    if (id) slot = store.findIndex((t) => t.id === id);
+    if (slot < 0 && typeof item.index === "number") slot = item.index;
+    if (slot < 0 && name) {
+      for (let i = store.length - 1; i >= 0; i--) {
+        if (store[i].name === name) { slot = i; break; }
+      }
     }
+    if (slot < 0) {
+      // 名字缺省或找不到同名调用：name 非空视为新调用开新槽，否则续写最后一个
+      slot = name ? store.length : (store.length ? store.length - 1 : 0);
+    }
+
     if (!store[slot]) store[slot] = { id: "", name: "", arguments: "" };
     const cur = store[slot];
     if (name) cur.name = name;
-    if (typeof item.id === "string" && item.id && !cur.id) cur.id = item.id;
+    if (id && !cur.id) cur.id = id;
+    // 兜底：vLLM 形态首段可能不带 id，补一个稳定 id 让客户端 SDK 能归并增量
+    if (!cur.id) cur.id = genId("call");
     cur.arguments = args.startsWith(cur.arguments) ? args : cur.arguments + args;
     slots.push(slot);
   }
@@ -236,10 +254,12 @@ function streamAIAsSSE(
         if (!cancelled) controller.enqueue(enc.encode(data));
       };
       let lastActivity = Date.now();
-      // 心跳 timer 只建一次：静默超过 15 秒才补发心跳，避免逐 chunk 重建 timer
+      // 心跳 timer 只建一次：静默超过 15 秒才补发心跳，避免逐 chunk 重建 timer。
+      // tick 间隔降到 1s：若按 HEARTBEAT_MS 间隔 tick，采样抖动会让最坏延迟接近 2 倍，
+      // 空检查开销对 Worker 可忽略
       const heartbeat = setInterval(() => {
         if (Date.now() - lastActivity >= HEARTBEAT_MS) hooks.heartbeat(send);
-      }, HEARTBEAT_MS);
+      }, 1_000);
       const stopHeartbeat = () => clearInterval(heartbeat);
 
       // 兜底：静默超过 STALL_TIMEOUT_MS 视为上游挂死（心跳只会让连接一直空转），
@@ -336,6 +356,8 @@ async function collectFullText(
       armIdleTimer();
     }
   );
+  // 提前挂空 catch：超时分支下 consume 若后续再 reject 会成为 unhandled rejection
+  consume.catch(() => {});
   armIdleTimer();
   try {
     await Promise.race([consume, timedOut]);
@@ -372,6 +394,9 @@ function buildAIOptions(
     stream: true, // 始终流式接收 Workers AI，再按客户端需求转换
   };
   if (typeof body.max_tokens === "number") options.max_tokens = body.max_tokens;
+  // 新版 OpenAI SDK 对 reasoning 模型默认发 max_completion_tokens（已弃用 max_tokens），
+  // 透传之，避免静默回退到 Workers AI 默认值
+  else if (typeof body.max_completion_tokens === "number") options.max_tokens = body.max_completion_tokens;
   if (typeof body.temperature === "number") options.temperature = body.temperature;
   if (typeof body.top_p === "number") options.top_p = body.top_p;
   // OpenAI 的 stop 是 string | string[]；Anthropic 的 stop_sequences 是 string[]，
@@ -472,7 +497,39 @@ async function proxyToAnthropic(
     body: bodyText,
   });
 
-  const resp = await fetch(proxyReq, { signal: request.signal });
+  // 连接阶段超时：Anthropic 正常数秒内返回响应头，超时说明上游挂死，避免 Worker 无限等待。
+  // body 流式阶段不设整体超时——长生成/工具调用循环可能持续数分钟，上游自带 stall 检测，
+  // 这里只兜底「连不上」。客户端断开仍会中断上游（request.signal 驱动 controller.abort）。
+  const controller = new AbortController();
+  let connectTimedOut = false;
+  const onClientAbort = () => controller.abort();
+  if (request.signal.aborted) controller.abort();
+  else request.signal.addEventListener("abort", onClientAbort);
+  const connectTimeout = setTimeout(() => {
+    connectTimedOut = true;
+    controller.abort();
+  }, CONNECT_TIMEOUT_MS);
+
+  let resp: Response;
+  try {
+    resp = await fetch(proxyReq, { signal: controller.signal });
+  } catch (e) {
+    // 提前返回 / 抛错路径才移除监听；成功路径保留，见 finally 注释
+    request.signal.removeEventListener("abort", onClientAbort);
+    if (connectTimedOut) {
+      return errorResponse(504, {
+        type: "error",
+        error: { type: "api_error", message: `Anthropic upstream connect timeout after ${CONNECT_TIMEOUT_MS}ms` },
+      });
+    }
+    throw e;
+  } finally {
+    clearTimeout(connectTimeout);
+    // 成功路径不移除 onClientAbort：fetch resolve 仅代表收到响应头，body 仍在流式传输，
+    // 客户端断开必须继续通过 controller.abort() 取消上游响应体。监听挂在 request.signal
+    // 上，Worker 每次请求独立 isolate，请求结束即整体销毁，不构成泄漏。
+  }
+
   if (!resp.ok && !resp.body) {
     // 拿不到响应体时避免空 200 兜底（正常不会发生，防御性）
     return errorResponse(502, {
