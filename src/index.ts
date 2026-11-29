@@ -80,7 +80,7 @@ const MODELS = {
 const MODELS_JSON = JSON.stringify(MODELS);
 
 // 启发式 token 估算（中日韩字符约 1 token，其他字符 0.25 token）
-function estimateTokens(text: string): number {
+export function estimateTokens(text: string): number {
   if (!text) return 0;
   // 一次扫描统计 CJK 字符数（U+4E00–U+9FFF 汉字、U+3040–U+30FF 假名、U+AC00–U+D7AF 谚文），
   // 其余按 0.25 token/UTF-16 码元估算。大 prompt 下逐字符正则会成为 CPU 热点，故整体扫描；
@@ -92,7 +92,7 @@ function estimateTokens(text: string): number {
 
 // 从 OpenAI / Anthropic 的 content 字段抽取文本：string 直返，
 // 数组形式只取 type === "text" 的片段拼接（多模态 content 中的图片等被忽略）
-function extractText(content: any): string {
+export function extractText(content: any): string {
   if (typeof content === "string") return content;
   if (Array.isArray(content))
     return content
@@ -105,7 +105,7 @@ function extractText(content: any): string {
 
 // 恒时比较 API key，避免逐字符短路比较的时序侧信道。
 // 长度不同直接返回 false（仅泄露长度，不泄露内容）。
-function safeEqual(a: string, b: string): boolean {
+export function safeEqual(a: string, b: string): boolean {
   if (a.length !== b.length) return false;
   let diff = 0;
   for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
@@ -131,7 +131,7 @@ function safeReturn(aiResponse: any) {
 // 流式 tool_calls 有两种可能形态：vLLM 式增量片段（每次只带 arguments 的一小段）
 // 与整段重发（每次携带完整 arguments）。判断规则：新片段若以已累积内容为前缀则视为
 // 整段重发直接替换，否则视为增量追加；无 index 但工具名变化时视为新的一次调用。
-interface AccumulatedToolCall {
+export interface AccumulatedToolCall {
   id: string;
   name: string;
   arguments: string;
@@ -141,7 +141,7 @@ interface AccumulatedToolCall {
 // 匹配已有调用的优先级：id > index > 名字（从后往前）。
 //  - id 是 OpenAI 形态的稳定锚点，index 乱序时也能归并到正确调用；
 //  - 无 id 无 index 的 vLLM 形态用名字从后往前匹配，同名调用交替时不会误开新槽。
-function accumulateToolCalls(store: AccumulatedToolCall[], items: any[]): (number | undefined)[] {
+export function accumulateToolCalls(store: AccumulatedToolCall[], items: any[]): (number | undefined)[] {
   const slots: (number | undefined)[] = [];
   for (const item of items) {
     const fn = item?.function;
@@ -179,17 +179,17 @@ function accumulateToolCalls(store: AccumulatedToolCall[], items: any[]): (numbe
 }
 
 // 过滤出有效调用（有工具名的），供输出转换使用
-function validToolCalls(store: AccumulatedToolCall[]): AccumulatedToolCall[] {
+export function validToolCalls(store: AccumulatedToolCall[]): AccumulatedToolCall[] {
   return store.filter((t) => t.name);
 }
 
 // 工具调用 token 估算：无有效调用时为 0，避免 JSON.stringify([]) 把 "[]" 算成 1 token
-function estimateToolTokens(tools: AccumulatedToolCall[]): number {
+export function estimateToolTokens(tools: AccumulatedToolCall[]): number {
   return tools.length ? estimateTokens(JSON.stringify(tools)) : 0;
 }
 
 // Anthropic tools（{name, description, input_schema}）→ Workers AI / OpenAI 格式
-function convertAnthropicTools(tools: any): unknown {
+export function convertAnthropicTools(tools: any): unknown {
   if (!Array.isArray(tools)) return undefined;
   const converted = tools
     .filter((t: any) => typeof t?.name === "string" && t.name)
@@ -207,7 +207,7 @@ function convertAnthropicTools(tools: any): unknown {
 // Anthropic tool_choice → OpenAI 语义（Workers AI 后端 vLLM 兼容）：
 // auto→auto，any→required，tool→具名 function，none→none（显式禁用工具）。
 // 不支持的值返回 undefined 交给模型默认。
-function convertAnthropicToolChoice(tc: any): unknown {
+export function convertAnthropicToolChoice(tc: any): unknown {
   if (!tc || typeof tc !== "object") return undefined;
   if (tc.type === "auto") return "auto";
   if (tc.type === "any") return "required";
@@ -220,7 +220,7 @@ function convertAnthropicToolChoice(tc: any): unknown {
 // 兼容三种形态：binding 常规输出（response/response_text 为字符串）、
 // vLLM 式把结构化输出放在 response 对象里、OpenAI REST 兼容形态（choices[0].delta）。
 // response 为对象时不能当文本透传（会被 JSON.stringify 成字符串发给客户端）。
-function extractChunk(parsed: any): { text: string; toolCalls?: any[] } {
+export function extractChunk(parsed: any): { text: string; toolCalls?: any[] } {
   let text = "";
   let toolCalls: any[] | undefined;
   if (typeof parsed.response === "string") text = parsed.response;
@@ -238,7 +238,7 @@ function extractChunk(parsed: any): { text: string; toolCalls?: any[] } {
   return { text, toolCalls };
 }
 
-async function parseSSEChunks(
+export async function parseSSEChunks(
   rawChunks: AsyncIterable<string | Uint8Array>,
   onText: (text: string) => boolean | void,
   onToolCalls?: (toolCalls: any[]) => boolean | void
@@ -298,7 +298,7 @@ async function parseSSEChunks(
 //   onToolCalls —— 每收到一段工具调用增量（同时用于累积）
 //   onDone    —— 正常收尾（finish 块 / message_stop）
 //   onError   —— 异常转协议内错误事件
-function streamAIAsSSE(
+export function streamAIAsSSE(
   aiResponse: AsyncIterable<string | Uint8Array>,
   hooks: {
     heartbeat: (send: (data: string) => void) => void;
@@ -394,7 +394,7 @@ function streamAIAsSSE(
 // 非流式聚合：消费 Workers AI SSE 流，拼出完整文本与累积后的工具调用。
 // 超时兜底：空闲超过 idleMs（自上次收到文本起算）才判挂起，长生成不会被误杀；
 // 触发时抛错并终止上游迭代器（Workers AI 按 CPU 时间计费）。
-async function collectFullText(
+export async function collectFullText(
   aiResponse: AsyncIterable<string | Uint8Array>,
   // 非流式聚合的挂死兜底与流式 STALL_TIMEOUT_MS 对齐，慢速长生成不会被误杀
   idleMs = STALL_TIMEOUT_MS
@@ -441,7 +441,7 @@ async function collectFullText(
 // Anthropic 分支经 convertAnthropicTools / convertAnthropicToolChoice 转换）；
 // 不支持工具调用的模型会自然报错，比静默丢弃好——客户端至少能看到失败原因。
 // OpenAI / Anthropic 两个转换分支共用。
-function buildAIOptions(
+export function buildAIOptions(
   body: any,
   messages: { role: string; content: string }[],
   extra?: { tools?: unknown; tool_choice?: unknown }
@@ -480,13 +480,13 @@ function buildAIOptions(
 
 // 判断是否为"模型不存在"类错误：Workers AI 对无效 model 抛错时 message 带相关字样。
 // 这类错误应映射为 404 而非 500，客户端（OpenAI SDK / Claude Code）的重试与报错展示更友好。
-function isModelNotFound(e: any): boolean {
+export function isModelNotFound(e: any): boolean {
   const msg = String(e?.message ?? e).toLowerCase();
   return /model.*(not found|not exist|invalid|no such)|no such model|unknown model/.test(msg);
 }
 
 // 统一错误响应：OpenAI 分支用 {error:{message}}，Anthropic 分支用 {type:"error"}
-function errorResponse(
+export function errorResponse(
   status: number,
   body: { error: { message: string; type?: string } } | { type: "error"; error: { type: string; message: string } }
 ): Response {
@@ -500,7 +500,7 @@ function errorResponse(
 // @cf/* 模型走 Workers AI 转换；其余（claude-* 等）透传到 api.anthropic.com。
 // 透传分支保留 anthropic-beta / safeguards / safeguard_results，使 Claude Code
 // auto mode 的 server-side classifier 检查可生效（不再产生额外计费）。
-async function handleMessages(request: Request, env: Env): Promise<Response> {
+export async function handleMessages(request: Request, env: Env): Promise<Response> {
   // 读取原始 body 文本：透传分支需原样转发（保留 safeguards 等所有字段），
   // 转换分支需解析出 model 做分流。
   const bodyText = await request.text();
@@ -550,7 +550,7 @@ async function handleMessages(request: Request, env: Env): Promise<Response> {
 }
 
 // 透传到 api.anthropic.com：请求原样转发，流式响应逐块透传，不缓冲、不改写。
-async function proxyToAnthropic(
+export async function proxyToAnthropic(
   request: Request,
   env: Env,
   bodyText: string
@@ -656,7 +656,7 @@ async function proxyToAnthropic(
 
 // Workers AI 转换分支：把 Anthropic Messages 请求转成 Workers AI 调用，
 // 再把 Workers AI 的 SSE 输出转回 Anthropic Messages 格式（流式 / 非流式）。
-async function handleMessagesViaWorkersAI(env: Env, body: any): Promise<Response> {
+export async function handleMessagesViaWorkersAI(env: Env, body: any): Promise<Response> {
   const model = body.model as string;
   const stream = body.stream === true;
 
@@ -873,7 +873,7 @@ export default {
   },
 };
 
-async function handleRequest(request: Request, env: Env): Promise<Response> {
+export async function handleRequest(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
 
   // 健康检查：置于鉴权之前，外部拨测（uptime monitor）无需携带凭证即可探活

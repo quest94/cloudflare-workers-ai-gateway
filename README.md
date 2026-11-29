@@ -62,6 +62,8 @@ npm run deploy
 
 ```bash
 npm run cf-typegen   # 重新生成 worker-configuration.d.ts
+npm test            # 运行测试（vitest）
+npm run test:watch  # 测试监听模式
 ```
 
 ## 项目结构

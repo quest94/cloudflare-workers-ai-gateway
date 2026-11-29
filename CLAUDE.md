@@ -22,7 +22,18 @@ npm install                # 安装依赖
 npm run dev                # 本地开发（直接 wrangler dev）
 npm run deploy             # 部署
 npm run cf-typegen         # 重新生成 worker-configuration.d.ts（不要手改该文件）
+npm test                   # 运行测试（vitest run）
+npm run test:watch         # 测试监听模式
 ```
+
+## 测试基建
+
+- 测试框架用 **Vitest**（`npm test` 走 `vitest run`，`npm run test:watch` 走监听模式），配置在 `vitest.config.mts`，用例统一放 `test/` 目录。
+- 用例在 Node 环境跑，不依赖 `workerd` runtime。被测代码是 `src/index.ts` 里导出的纯函数 / `handleRequest` / `handleMessages` 等——为此这些函数都加了 `export`。
+- 模拟 Workers AI 的标准做法：构造一个 `Env`，其 `AI.run` 用 `vi.fn(async () => sse(...))` 返回一个逐行 `yield` 的 SSE 异步迭代器（见 `test/index.test.ts` 的 `makeEnv` / `sse` 工具函数）。
+- 模拟 Anthropic 透传：用 `vi.stubGlobal("fetch", ...)` 拦截 `proxyToAnthropic` 里的上游 `fetch`，断言转发目标 URL、`x-api-key`、`anthropic-beta` 头与 body 原样透传。
+- `handleRequest` / `handleMessages` 返回的是标准 `Response`，断言时直接 `resp.json()` / `resp.text()`；流式分支断言返回体里包含对应的事件名（如 `event: message_start`）。
+- `tsconfig.json` 的 `include` 只有 `["src"]`，故 `tsc --noEmit` 不检查 `test/`；测试文件由 vitest 的 esbuild 转译运行，改 `src/index.ts` 的导出签名时若影响测试，`npm test` 会即时暴露。
 
 本地鉴权：在 `.dev.vars`（已被 `.gitignore` 忽略）中设置 `ACCESS_API_KEY=...`（网关自身鉴权）、`ANTHROPIC_API_KEY=...`（透传 Anthropic 用的统一凭证）；线上用 `npx wrangler secret put ACCESS_API_KEY` / `npx wrangler secret put ANTHROPIC_API_KEY`。不要把它们写进 `wrangler.jsonc` 的 `vars`。
 
