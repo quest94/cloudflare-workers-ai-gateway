@@ -9,22 +9,22 @@ export interface Env {
 // 启发式 token 估算（中日韩字符约 1 token，其他字符 0.25 token）
 function estimateTokens(text: string): number {
   if (!text) return 0;
-  let tokens = 0;
-  // CJK 统一表意文字 U+4E00–U+9FFF、日文假名 U+3040–U+30FF、韩文谚文 U+AC00–U+D7AF
-  const cjkRegex = /[一-鿿぀-ヿ가-힯]/;
-  for (const char of text) {
-    tokens += cjkRegex.test(char) ? 1 : 0.25;
-  }
-  return Math.ceil(tokens);
+  // 一次扫描统计 CJK 字符数（U+4E00–U+9FFF 汉字、U+3040–U+30FF 假名、U+AC00–U+D7AF 谚文），
+  // 其余按 0.25 token/UTF-16 码元估算。大 prompt 下逐字符正则会成为 CPU 热点，故整体扫描；
+  // 用 replace 剔除 CJK 后按长度差计数，避免 match 为每个命中字符分配数组元素。
+  const nonCjk = text.replace(/[一-鿿぀-ヿ가-힯]/g, "").length;
+  const cjk = text.length - nonCjk;
+  return Math.ceil(cjk + nonCjk * 0.25);
 }
 
 async function parseSSEChunks(
   rawChunks: AsyncIterable<string | Uint8Array>,
-  onText: (text: string) => void
+  onText: (text: string) => boolean | void
 ) {
+  const decoder = new TextDecoder();
   let buffer = "";
   for await (const chunk of rawChunks) {
-    const raw = typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk);
+    const raw = typeof chunk === "string" ? chunk : decoder.decode(chunk);
     buffer += raw;
     const lines = buffer.split("\n");
     buffer = lines.pop() || "";
@@ -37,7 +37,8 @@ async function parseSSEChunks(
       try {
         const parsed = JSON.parse(data) as { response?: string; response_text?: string };
         const text = parsed.response ?? parsed.response_text ?? "";
-        if (text) onText(text);
+        // onText 返回 false 表示停止消费（客户端已断开），提前结束上游迭代
+        if (text && onText(text) === false) return;
       } catch {
         // 忽略非 JSON 行
       }
@@ -64,38 +65,40 @@ function streamAIAsSSE(
   }
 ): Response {
   const enc = new TextEncoder();
+  let cancelled = false; // 客户端断开后置位，提前结束对上游流的消费
   const responseStream = new ReadableStream({
     async start(controller) {
-      let heartbeat: ReturnType<typeof setInterval> | null = null;
-      const send = (data: string) => controller.enqueue(enc.encode(data));
-
-      const startHeartbeat = () => {
-        if (heartbeat) clearInterval(heartbeat);
-        heartbeat = setInterval(() => hooks.heartbeat(send), 15000);
+      const send = (data: string) => {
+        if (!cancelled) controller.enqueue(enc.encode(data));
       };
-      const stopHeartbeat = () => {
-        if (heartbeat) {
-          clearInterval(heartbeat);
-          heartbeat = null;
-        }
-      };
+      let lastActivity = Date.now();
+      // 心跳 timer 只建一次：静默超过 15 秒才补发心跳，避免逐 chunk 重建 timer
+      const heartbeat = setInterval(() => {
+        if (Date.now() - lastActivity >= 15000) hooks.heartbeat(send);
+      }, 15000);
+      const stopHeartbeat = () => clearInterval(heartbeat);
 
       try {
         hooks.onStart?.(send);
-        // 启动心跳，防止首 token 冷启动超时
-        startHeartbeat();
         await parseSSEChunks(aiResponse, (text) => {
-          startHeartbeat(); // 收到文本，重置计时
+          if (cancelled) return false; // 客户端已断开，停止消费剩余输出
+          lastActivity = Date.now();
           hooks.onText(text, send);
         });
-        stopHeartbeat();
-        hooks.onDone(send);
+        if (!cancelled) hooks.onDone(send);
       } catch (e: any) {
         hooks.onError(e, send);
       } finally {
         stopHeartbeat();
-        controller.close();
+        // cancel() 之后 close 会抛 TypeError，静默吞掉即可
+        try { controller.close(); } catch { /* 流已被客户端取消 */ }
       }
+    },
+    // 客户端断开连接时触发：置位标记并终止上游迭代器，
+    // 停止消费 Workers AI 输出（Workers 按 CPU 时间计费，不白烧钱）
+    cancel() {
+      cancelled = true;
+      (aiResponse as any)?.return?.();
     },
   });
 
@@ -106,6 +109,38 @@ function streamAIAsSSE(
       "Access-Control-Allow-Origin": "*",
       "X-Accel-Buffering": "no",
     },
+  });
+}
+
+// 非流式聚合：消费 Workers AI SSE 流，拼出完整文本
+async function collectFullText(aiResponse: AsyncIterable<string | Uint8Array>): Promise<string> {
+  let fullText = "";
+  await parseSSEChunks(aiResponse, (text) => {
+    fullText += text;
+  });
+  return fullText;
+}
+
+// 构造 Workers AI 调用参数：采样参数有值才带，避免 undefined 覆盖默认行为。
+// OpenAI / Anthropic 两个转换分支共用。
+function buildAIOptions(body: any, messages: { role: string; content: string }[]) {
+  const options: { messages: typeof messages; stream: boolean; max_tokens?: number; temperature?: number } = {
+    messages,
+    stream: true, // 始终流式接收 Workers AI，再按客户端需求转换
+  };
+  if (typeof body.max_tokens === "number") options.max_tokens = body.max_tokens;
+  if (typeof body.temperature === "number") options.temperature = body.temperature;
+  return options;
+}
+
+// 统一错误响应：OpenAI 分支用 {error:{message}}，Anthropic 分支用 {type:"error"}
+function errorResponse(
+  status: number,
+  body: { error: { message: string } } | { type: "error"; error: { type: string; message: string } }
+): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json; charset=utf-8" },
   });
 }
 
@@ -121,9 +156,9 @@ async function handleMessages(request: Request, env: Env): Promise<Response> {
   try {
     body = JSON.parse(bodyText);
   } catch {
-    return new Response(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "Invalid JSON" } }), {
-      status: 400,
-      headers: { "Content-Type": "application/json" },
+    return errorResponse(400, {
+      type: "error",
+      error: { type: "invalid_request_error", message: "Invalid JSON" },
     });
   }
 
@@ -141,10 +176,10 @@ async function proxyToAnthropic(
   bodyText: string
 ): Promise<Response> {
   if (!env.ANTHROPIC_API_KEY) {
-    return new Response(
-      JSON.stringify({ type: "error", error: { type: "configuration_error", message: "ANTHROPIC_API_KEY not set" } }),
-      { status: 503, headers: { "Content-Type": "application/json" } }
-    );
+    return errorResponse(503, {
+      type: "error",
+      error: { type: "configuration_error", message: "ANTHROPIC_API_KEY not set" },
+    });
   }
 
   const url = new URL(request.url);
@@ -174,7 +209,8 @@ async function proxyToAnthropic(
   // 透传响应：body（含 safeguard_results）原样转发，流式逐块不缓冲；
   // 保留 Claude Code 依赖的响应头（stall 检测 / 重试 / 用量展示）。
   const responseHeaders = new Headers();
-  const forward = ["content-type", "retry-after", "x-should-retry"];
+  // request-id 供客户端排障查日志用，与重试/限流头一并透传
+  const forward = ["content-type", "retry-after", "x-should-retry", "request-id"];
   for (const h of forward) {
     const v = resp.headers.get(h);
     if (v) responseHeaders.set(h, v);
@@ -221,8 +257,13 @@ async function handleMessagesViaWorkersAI(env: Env, body: any): Promise<Response
         .map((c: any) => {
           if (c.type === "text") return c.text ?? "";
           if (c.type === "tool_use") return JSON.stringify(c.input ?? {});
-          if (c.type === "tool_result")
-            return typeof c.content === "string" ? c.content : "";
+          if (c.type === "tool_result") {
+            // tool_result.content 可能是 string 或 [{type:"text",text}]（Claude Code 常用数组形式）
+            if (typeof c.content === "string") return c.content;
+            if (Array.isArray(c.content))
+              return c.content.filter((x: any) => x.type === "text").map((x: any) => x.text).join("\n");
+            return "";
+          }
           return "";
         })
         .join("\n");
@@ -237,9 +278,11 @@ async function handleMessagesViaWorkersAI(env: Env, body: any): Promise<Response
     0
   );
 
+  const aiOptions = buildAIOptions(body, aiMessages);
+
   // 始终流式接收 Workers AI，再按客户端需求转换
   // @ts-ignore
-  const aiResponse = await env.AI.run(model, { messages: aiMessages, stream: true });
+  const aiResponse = await env.AI.run(model, aiOptions);
 
   const messageId = `msg_${Date.now().toString(36)}`;
 
@@ -294,10 +337,7 @@ async function handleMessagesViaWorkersAI(env: Env, body: any): Promise<Response
       },
     });
   } else {
-    let fullText = "";
-    await parseSSEChunks(aiResponse as unknown as AsyncIterable<string | Uint8Array>, (text) => {
-      fullText += text;
-    });
+    const fullText = await collectFullText(aiResponse as unknown as AsyncIterable<string | Uint8Array>);
     const outputTokens = estimateTokens(fullText);
 
     const responseData = {
@@ -321,22 +361,39 @@ async function handleMessagesViaWorkersAI(env: Env, body: any): Promise<Response
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
-    const url = new URL(request.url);
+    // 统一给所有响应补 CORS 头：预检之外的实际响应若缺此头，
+    // 浏览器端会因同源策略读不到 body（即便请求本身是 200）
+    const response = await handleRequest(request, env);
+    response.headers.set("Access-Control-Allow-Origin", "*");
+    return response;
+  },
+};
 
-    // 基础认证检查（如果设置了 API_KEY）
-    if (env.API_KEY && request.headers.get("Authorization") !== `Bearer ${env.API_KEY}`) {
-      return new Response("Unauthorized", { status: 401 });
-    }
+async function handleRequest(request: Request, env: Env): Promise<Response> {
+  const url = new URL(request.url);
 
-    // CORS 预检处理
+    // CORS 预检处理：置于鉴权之前——浏览器预检请求不会携带凭证头，
+    // 若先鉴权会把所有浏览器客户端挡在门外。
     if (request.method === "OPTIONS") {
       return new Response(null, {
         headers: {
           "Access-Control-Allow-Origin": "*",
           "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-          "Access-Control-Allow-Headers": "Content-Type, Authorization",
+          "Access-Control-Allow-Headers":
+            "Content-Type, Authorization, anthropic-beta, anthropic-version, anthropic-workspace-id, x-api-key",
         },
       });
+    }
+
+    // 基础认证检查（如果设置了 API_KEY）。
+    // 同时接受 Authorization: Bearer（OpenAI 习惯）与 x-api-key（Anthropic 习惯，Claude Code 用后者）。
+    if (env.API_KEY) {
+      const apiKey =
+        request.headers.get("Authorization")?.replace(/^Bearer\s+/, "") ??
+        request.headers.get("x-api-key");
+      if (apiKey !== env.API_KEY) {
+        return errorResponse(401, { error: { message: "Incorrect API key" } });
+      }
     }
 
     // 1. 模型列表接口 (OpenAI 兼容)
@@ -408,7 +465,7 @@ export default {
 
         // 简单的请求参数校验
         if (!model || !messages || !Array.isArray(messages)) {
-          return new Response("Bad Request", { status: 400 });
+          return errorResponse(400, { error: { message: "model and messages are required, messages must be an array" } });
         }
 
         // 检查是否需要返回 usage
@@ -427,18 +484,18 @@ export default {
           }
         }
 
+        // 透传采样参数（buildAIOptions 内部有值才带）
+        const aiOptions = buildAIOptions(body, messages.map((m: any) => ({
+          role: m.role,
+          content: typeof m.content === "string" ? m.content :
+                   (Array.isArray(m.content)
+                     ? m.content.filter((c: any) => c.type === "text").map((c: any) => c.text).join("\n")
+                     : ""),
+        })));
+
         // 执行 Workers AI 推理（始终开启流式接收，前端按需处理）
         // @ts-ignore
-        const aiResponse = await env.AI.run(model, {
-          messages: messages.map((m: any) => ({
-            role: m.role,
-            content: typeof m.content === "string" ? m.content :
-                     (Array.isArray(m.content)
-                       ? m.content.filter((c: any) => c.type === "text").map((c: any) => c.text).join("\n")
-                       : ""),
-          })),
-          stream: true,
-        });
+        const aiResponse = await env.AI.run(model, aiOptions);
 
         if (stream) {
           // ===== 流式响应分支 =====
@@ -491,10 +548,7 @@ export default {
           });
         } else {
           // ===== 非流式响应分支 =====
-          let fullText = "";
-          await parseSSEChunks(aiResponse as unknown as AsyncIterable<string | Uint8Array>, (text) => {
-            fullText += text;
-          });
+          const fullText = await collectFullText(aiResponse as unknown as AsyncIterable<string | Uint8Array>);
 
           const completionTokens = estimateTokens(fullText);
 
@@ -529,10 +583,7 @@ export default {
         }
 
       } catch (e: any) {
-        return new Response(JSON.stringify({ error: e.message }), {
-          status: 500,
-          headers: { "Content-Type": "application/json" },
-        });
+        return errorResponse(500, { error: { message: String(e?.message ?? e) } });
       }
     }
 
@@ -542,13 +593,10 @@ export default {
         return await handleMessages(request, env);
       } catch (e: any) {
         // 兜底：模型不存在 / Workers AI 内部错误等，返回 Anthropic 格式错误而非裸 500
-        return new Response(
-          JSON.stringify({
-            type: "error",
-            error: { type: "api_error", message: String(e.message ?? e) },
-          }),
-          { status: 500, headers: { "Content-Type": "application/json" } }
-        );
+        return errorResponse(500, {
+          type: "error",
+          error: { type: "api_error", message: String(e.message ?? e) },
+        });
       }
     }
 
@@ -558,5 +606,4 @@ export default {
     }
 
     return new Response("Not Found", { status: 404 });
-  },
-};
+}

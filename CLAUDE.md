@@ -28,10 +28,10 @@ npm run cf-typegen         # 重新生成 worker-configuration.d.ts（不要手�
 
 ## 请求处理架构（src/index.ts）
 
-单个 `fetch` 处理器按顺序处理：
+单个 `fetch` 处理器按顺序处理（入口 `fetch` 先统一补 CORS 头，再委托 `handleRequest`）：
 
-1. **鉴权**：`env.API_KEY` 存在时要求所有请求带 `Authorization: Bearer <API_KEY>`，否则 401；未配置则放行。注意该检查发生在 CORS 预检之前。
-2. **CORS 预检**：`OPTIONS` 统一返回允许 `Content-Type, Authorization` 的响应头。
+1. **CORS 预检**：`OPTIONS` 统一返回允许 `Content-Type, Authorization, anthropic-*, x-api-key` 的响应头；置于鉴权之前——浏览器预检不携带凭证头，先鉴权会挡掉所有浏览器客户端。
+2. **鉴权**：`env.API_KEY` 存在时校验请求凭证，**同时接受 `Authorization: Bearer <API_KEY>` 与 `x-api-key: <API_KEY>`**（Anthropic 生态客户端如 Claude Code 用后者），不匹配返回 401 JSON；未配置则放行。
 3. **`GET /v1/models`**：返回硬编码的 Workers AI 模型列表（OpenAI `list` 格式），每个模型旁用注释写明选型理由（省额度 / 工具调用友好 / 编程专用等）。
 4. **`POST /v1/chat/completions`**：
    - 校验 `model`、`messages` 必填；`messages` 中数组形式的多模态内容只抽取 `type === "text"` 的片段拼接后转发。
@@ -40,11 +40,11 @@ npm run cf-typegen         # 重新生成 worker-configuration.d.ts（不要手�
    - `usage` 始终按启发式估算（中日韩字符约 1 token，其他字符 0.25 token），仅在流式请求带 `stream_options.include_usage` 时追加 usage 收尾块。
 5. **`POST /v1/messages`**（Anthropic Messages 兼容）：
    - 解析请求 `model` 字段做分流：`@cf/*` → `handleMessagesViaWorkersAI`（将 Anthropic 格式转成 Workers AI 调用，输出转回 Anthropic SSE 格式），其余 → `proxyToAnthropic`（透传到 `api.anthropic.com`）。
-   - 透传分支：请求 body 原样转发（保留 `safeguards` 等字段），`anthropic-beta` 头原样转发（与 `safeguards` 成对，缺失则 auto mode classifier 失效）；响应 body 与关键响应头（`retry-after`、`x-should-retry`、`anthropic-ratelimit-unified-*`）原样回传；使用 `env.ANTHROPIC_API_KEY` 作为统一凭证。
+   - 透传分支：请求 body 原样转发（保留 `safeguards` 等字段），`anthropic-beta` 头原样转发（与 `safeguards` 成对，缺失则 auto mode classifier 失效）；响应 body 与关键响应头（`retry-after`、`x-should-retry`、`request-id`、`anthropic-ratelimit-unified-*`）原样回传；使用 `env.ANTHROPIC_API_KEY` 作为统一凭证。
    - Workers AI 转换分支：将 Anthropic 的 `system`（string 或 content blocks）和 `content`（string / text / tool_use / tool_result）转成 Workers AI 的简单 messages 格式，输出再转回 Anthropic 流式事件序列（`message_start` → `content_block_start` → `content_block_delta` → `content_block_stop` → `message_delta` → `message_stop`），流式用 `ping` 事件做心跳。
 6. **`GET /health`** 与兜底 404。
 
-流式实现要点：先发带 `role: "assistant"` 的首块；每 15 秒发 `: heartbeat\n\n` 注释心跳防止冷启动超时，收到文本后重置计时；结束前必发 `finish_reason: "stop"` 块，再按需发 usage 块，最后 `data: [DONE]`；异常以 `data: {"error": ...}` 返回并在 `finally` 中清理心跳、关闭流。
+流式实现要点：先发带 `role: "assistant"` 的首块；心跳 timer 只建一次，静默超过 15 秒才补发（OpenAI 用 `: heartbeat\n\n` 注释行，Anthropic 用 `ping` 事件），收到文本则刷新 `lastActivity`；结束前必发 `finish_reason: "stop"` 块，再按需发 usage 块，最后 `data: [DONE]`；异常以 `data: {"error": ...}` 返回并在 `finally` 中清理心跳、关闭流（`close` 包 try/catch——客户端 `cancel()` 后再 close 会抛 TypeError）。客户端断开时 `cancel()` 置位标记并调用上游迭代器的 `return()` 提前终止 Workers AI 消费，`parseSSEChunks` 的 `onText` 返回 `false` 也会停止消费。
 
 ## 容易踩的坑
 
