@@ -669,6 +669,7 @@ async function handleMessagesViaWorkersAI(env: Env, body: any): Promise<Response
     } else if (Array.isArray(m.content)) {
       content = m.content
         .map((c: any) => {
+          if (!c || typeof c !== "object") return ""; // 数组含 null/原始值，跳过
           if (c.type === "text") return typeof c.text === "string" ? c.text : "";
           // 保留工具名：裸 JSON 无头无尾，模型无从知道这是什么调用
           if (c.type === "tool_use")
@@ -931,20 +932,26 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
       // 检查是否需要返回 usage
       const includeUsage = stream_options?.include_usage === true;
 
-      // messages 数组本身已校验为数组，但元素可能为 null/原始值，过滤掉避免访问属性抛 TypeError → 500
-      const validMessages = messages.filter((m: any) => m && typeof m === "object");
+      // messages 数组本身已校验为数组，但元素可能为 null/原始值/嵌套数组，
+      // 过滤掉避免访问属性抛 TypeError → 500；嵌套数组会生成 role:undefined 的脏消息
+      const validMessages = messages.filter(
+        (m: any) => m && typeof m === "object" && !Array.isArray(m)
+      );
+
+      // 一次 extractText 复用给 token 计数与 AI 调用，避免每个消息抽取两遍文本
+      const aiMessages = validMessages.map((m: any) => ({
+        role: m.role,
+        content: extractText(m.content),
+      }));
 
       let promptTokens = 0;
-      for (const msg of validMessages) {
-        promptTokens += estimateTokens(extractText(msg.content));
+      for (const m of aiMessages) {
+        promptTokens += estimateTokens(m.content);
       }
 
       // 透传采样参数与 tools（buildAIOptions 内部有值才带）；
       // OpenAI tools 格式正是 Workers AI / vLLM 期望的格式，直接透传
-      const aiOptions = buildAIOptions(body, validMessages.map((m: any) => ({
-        role: m.role,
-        content: extractText(m.content),
-      })), {
+      const aiOptions = buildAIOptions(body, aiMessages, {
         tools: Array.isArray(body.tools) && body.tools.length ? body.tools : undefined,
         // OpenAI 的 tool_choice 语义与 Workers AI / vLLM 一致（auto / none / required / 具名），直接透传
         tool_choice: body.tool_choice,
