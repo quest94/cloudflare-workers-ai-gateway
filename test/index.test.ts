@@ -15,6 +15,7 @@ import {
   isModelNotFound,
   errorResponse,
   handleRequest,
+  handleMessagesViaWorkersAI,
   type Env,
   type AccumulatedToolCall,
 } from "../src/index";
@@ -448,6 +449,25 @@ describe("POST /v1/chat/completions", () => {
     expect(text).toContain("data: [DONE]");
   });
 
+  it("缺 role / 空 role / 非对象的消息被跳过，不生成脏消息", async () => {
+    const env = makeEnv(['data: {"response":"hi"}']);
+    await handleRequest(
+      jsonRequest("/v1/chat/completions", {
+        model: "@cf/qwen/qwen3-30b-a3b-fp8",
+        messages: [
+          { content: "no-role" },
+          { role: "", content: "empty-role" },
+          null,
+          { role: "user", content: "hi" },
+        ],
+      }),
+      env
+    );
+    const options = (env.AI.run as any).mock.calls[0][1];
+    expect(options.messages).toHaveLength(1);
+    expect(options.messages[0]).toEqual({ role: "user", content: "hi" });
+  });
+
   it("坏 JSON 返回 400", async () => {
     const resp = await handleRequest(
       new Request("https://x/v1/chat/completions", {
@@ -488,6 +508,69 @@ describe("POST /v1/messages", () => {
     expect(body.content[0]).toEqual({ type: "text", text: "hi" });
     expect(body.stop_reason).toBe("end_turn");
     expect(env.AI.run).toHaveBeenCalledTimes(1);
+  });
+
+  it("system 数组复用 extractText：非字符串 text 整项丢弃不留空段", async () => {
+    const env = makeEnv(['data: {"response":"hi"}']);
+    await handleRequest(
+      jsonRequest("/v1/messages", {
+        model: "@cf/zai-org/glm-4.7-flash",
+        system: [
+          { type: "text", text: "a" },
+          { type: "text", text: 123 },
+          { type: "text", text: "b" },
+        ],
+        messages: [{ role: "user", content: "hi" }],
+        max_tokens: 10,
+      }),
+      env
+    );
+    const options = (env.AI.run as any).mock.calls[0][1];
+    const sys = options.messages.find((m: any) => m.role === "system");
+    expect(sys.content).toBe("a\nb");
+  });
+
+  it("content 数组中的 image/thinking 块不留下多余空行", async () => {
+    const env = makeEnv(['data: {"response":"hi"}']);
+    await handleRequest(
+      jsonRequest("/v1/messages", {
+        model: "@cf/zai-org/glm-4.7-flash",
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "a" },
+              { type: "image", source: {} },
+              { type: "text", text: "b" },
+            ],
+          },
+        ],
+        max_tokens: 10,
+      }),
+      env
+    );
+    const options = (env.AI.run as any).mock.calls[0][1];
+    expect(options.messages[0].content).toBe("a\nb");
+  });
+
+  it("缺 role / 空 role / 非对象的消息被跳过，不生成脏消息", async () => {
+    const env = makeEnv(['data: {"response":"hi"}']);
+    await handleRequest(
+      jsonRequest("/v1/messages", {
+        model: "@cf/zai-org/glm-4.7-flash",
+        messages: [
+          { content: "no-role" },
+          { role: "", content: "empty-role" },
+          null,
+          { role: "user", content: "hi" },
+        ],
+        max_tokens: 10,
+      }),
+      env
+    );
+    const options = (env.AI.run as any).mock.calls[0][1];
+    expect(options.messages).toHaveLength(1);
+    expect(options.messages[0]).toEqual({ role: "user", content: "hi" });
   });
 
   it("@cf/* 流式返回 Anthropic 事件序列", async () => {

@@ -660,8 +660,9 @@ export async function handleMessagesViaWorkersAI(env: Env, body: any): Promise<R
 
   // Anthropic content 可能是 string 或 [{type:"text"},{type:"tool_use"},{type:"tool_result"}]
   for (const m of body.messages ?? []) {
-    // 数组含 null/原始值/嵌套数组/缺 role 的元素时跳过，避免访问属性抛 TypeError 或生成 role:undefined 脏消息
-    if (!m || typeof m !== "object" || Array.isArray(m) || typeof m.role !== "string") continue;
+    // 数组含 null/原始值/嵌套数组/缺 role（或空 role）的元素时跳过，
+    // 避免访问属性抛 TypeError 或生成 role:undefined / role:"" 脏消息
+    if (!m || typeof m !== "object" || Array.isArray(m) || typeof m.role !== "string" || !m.role) continue;
     let content: string;
     if (typeof m.content === "string") {
       content = m.content;
@@ -945,10 +946,10 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
       // 检查是否需要返回 usage
       const includeUsage = stream_options?.include_usage === true;
 
-      // messages 数组本身已校验为数组，但元素可能为 null/原始值/嵌套数组/缺 role，
-      // 过滤掉避免访问属性抛 TypeError → 500 或生成 role:undefined 的脏消息
+      // messages 数组本身已校验为数组，但元素可能为 null/原始值/嵌套数组/缺 role（或空 role），
+      // 过滤掉避免访问属性抛 TypeError → 500 或生成 role:undefined / role:"" 的脏消息
       const validMessages = messages.filter(
-        (m: any) => m && typeof m === "object" && !Array.isArray(m) && typeof m.role === "string"
+        (m: any) => m && typeof m === "object" && !Array.isArray(m) && typeof m.role === "string" && m.role
       );
 
       // 一次 extractText 复用给 token 计数与 AI 调用，避免每个消息抽取两遍文本
