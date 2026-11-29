@@ -1,6 +1,6 @@
 import { genId, isModelNotFound } from "./utils";
-import { MAX_BODY_BYTES } from "./constants";
 import { openaiError } from "./errors";
+import { parseJsonBody } from "./body";
 import { buildAIOptions, estimateOutputTokens } from "./ai";
 import { accumulateToolCalls, validToolCalls, collectFullText, streamAIAsSSE } from "./stream";
 import type { AccumulatedToolCall } from "./types";
@@ -10,24 +10,9 @@ import type { Env } from "./env";
 // OpenAI 兼容接口 /v1/chat/completions：校验参数、转成 Workers AI 调用，
 // 再把 Workers AI 的 SSE 输出按 stream 重新封装为 OpenAI 格式。
 export async function handleChatCompletions(request: Request, env: Env): Promise<Response> {
-  let body: any;
-  const bodyText = await request.text();
-  // chunked 无 content-length 时前面的 content-length 拦截会漏过，这里补一道：
-  // 文本已读入内存，但能省掉后续 JSON.parse 与 AI.run 的 CPU。length 是 UTF-16 码元数，
-  // 对中文会低估 3 倍，但对超大 body 拦截仍有效（主防线是 content-length）。
-  if (bodyText.length > MAX_BODY_BYTES) {
-    return openaiError(413, "invalid_request_error", "payload too large");
-  }
-  try {
-    body = JSON.parse(bodyText);
-  } catch {
-    // 坏 JSON 是客户端问题，应 400 而非 500
-    return openaiError(400, "invalid_request_error", "Invalid JSON");
-  }
-  // request.json() 对 "null" 返回 null 不抛错，解构 null 会抛 TypeError → 500，应 400
-  if (!body || typeof body !== "object" || Array.isArray(body)) {
-    return openaiError(400, "invalid_request_error", "request body must be a JSON object");
-  }
+  const parsed = await parseJsonBody(request, openaiError);
+  if (parsed.error) return parsed.error;
+  const { body } = parsed;
   try {
     const { model, messages, stream = false, stream_options } = body;
 

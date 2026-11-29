@@ -1,6 +1,7 @@
 import { genId } from "./utils";
-import { MAX_BODY_BYTES, CONNECT_TIMEOUT_MS } from "./constants";
+import { CONNECT_TIMEOUT_MS } from "./constants";
 import { anthropicError } from "./errors";
+import { parseJsonBody } from "./body";
 import { buildAIOptions, convertAnthropicTools, convertAnthropicToolChoice, estimateOutputTokens } from "./ai";
 import { accumulateToolCalls, validToolCalls, collectFullText, streamAIAsSSE } from "./stream";
 import { convertAnthropicMessages, estimatePromptTokens } from "./messages";
@@ -12,23 +13,10 @@ import type { Env } from "./env";
 // 透传分支保留 anthropic-beta / safeguards / safeguard_results，使 Claude Code
 // auto mode 的 server-side classifier 检查可生效（不再产生额外计费）。
 export async function handleMessages(request: Request, env: Env): Promise<Response> {
-  // 读取原始 body 文本：透传分支需原样转发（保留 safeguards 等所有字段），
-  // 转换分支需解析出 model 做分流。
-  const bodyText = await request.text();
-  // chunked 无 content-length 时前面的 content-length 拦截会漏过，这里补一道防御性检查
-  if (bodyText.length > MAX_BODY_BYTES) {
-    return anthropicError(413, "invalid_request_error", "payload too large");
-  }
-  let body: any;
-  try {
-    body = JSON.parse(bodyText);
-  } catch {
-    return anthropicError(400, "invalid_request_error", "Invalid JSON");
-  }
-  // JSON.parse("null") 会返回 null 不抛错，需显式拦截非对象 body，避免下面访问属性抛 TypeError
-  if (!body || typeof body !== "object" || Array.isArray(body)) {
-    return anthropicError(400, "invalid_request_error", "request body must be a JSON object");
-  }
+  // 透传分支需原样转发 body 文本（保留 safeguards 等所有字段），转换分支需解析出 model 做分流。
+  const parsed = await parseJsonBody(request, anthropicError);
+  if (parsed.error) return parsed.error;
+  const { body, bodyText } = parsed;
 
   const model = typeof body.model === "string" ? body.model : "";
   // 透传前先校验 model：缺失或非字符串时直接 400，省一次注定失败的上游往返

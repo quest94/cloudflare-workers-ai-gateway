@@ -48,9 +48,9 @@ npm run test:watch         # 测试监听模式
 
 ## 测试基建
 
-- 测试框架用 **Vitest**（`npm test` 走 `vitest run`，`npm run test:watch` 走监听模式），配置在 `vitest.config.mts`，用例统一放 `test/` 目录。
-- 用例在 Node 环境跑，不依赖 `workerd` runtime。被测代码是各模块导出的纯函数 / `handleRequest` / `handleMessages` 等——为此这些函数都加了 `export`。测试文件的 import 直接指向各模块（`../src/utils`、`../src/stream`、`../src/ai`、`../src/sse`、`../src/errors`、`../src/anthropic`），`index.ts` 只导出 `handleRequest` 与 `default`。
-- 模拟 Workers AI 的标准做法：构造一个 `Env`，其 `AI.run` 用 `vi.fn(async () => sse(...))` 返回一个逐行 `yield` 的 SSE 异步迭代器（见 `test/index.test.ts` 的 `makeEnv` / `sse` 工具函数）。
+- 测试框架用 **Vitest**（`npm test` 走 `vitest run`，`npm run test:watch` 走监听模式），配置在 `vitest.config.mts`，用例统一放 `test/` 目录，按被测模块拆分为 `utils.test.ts` / `stream.test.ts` / `ai.test.ts` / `messages.test.ts` / `sse.test.ts` / `integration.test.ts`。
+- 用例在 Node 环境跑，不依赖 `workerd` runtime。被测代码是各模块导出的纯函数 / `handleRequest` / `handleMessages` 等——为此这些函数都加了 `export`。测试文件的 import 直接指向各模块，`index.ts` 只导出 `handleRequest` 与 `default`。
+- 模拟 Workers AI 的标准做法：构造一个 `Env`，其 `AI.run` 用 `vi.fn(async () => sse(...))` 返回一个逐行 `yield` 的 SSE 异步迭代器（见 `test/helpers.ts` 的 `makeEnv` / `sse` / `jsonRequest` 工具函数）。
 - 模拟 Anthropic 透传：用 `vi.stubGlobal("fetch", ...)` 拦截 `proxyToAnthropic` 里的上游 `fetch`，断言转发目标 URL、`x-api-key`、`anthropic-beta` 头与 body 原样透传。
 - `handleRequest` / `handleMessages` 返回的是标准 `Response`，断言时直接 `resp.json()` / `resp.text()`；流式分支断言返回体里包含对应的事件名（如 `event: message_start`）。
 - `tsconfig.json` 的 `include` 只有 `["src"]`，故 `tsc --noEmit` 不检查 `test/`；测试文件由 vitest 的 esbuild 转译运行，改各模块的导出签名时若影响测试，`npm test` 会即时暴露。`models.json` 的 JSON 导入由 `moduleResolution: "bundler"` 隐式支持（无需显式 `resolveJsonModule`）；新增/替换模型只改 `src/models.json`，选型理由记在 `src/models.ts` 顶部注释。
