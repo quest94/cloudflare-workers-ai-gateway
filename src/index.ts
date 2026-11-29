@@ -45,6 +45,70 @@ async function parseSSEChunks(
   }
 }
 
+// ===== 流式输出通用骨架 =====
+// OpenAI / Anthropic 两套流式分支共用：心跳防超时、逐行容错解析 Workers AI SSE、
+// 异常兜底与流清理。协议差异通过回调注入：
+//   heartbeat —— 心跳载荷（OpenAI 用注释行，Anthropic 用 ping 事件）
+//   onStart   —— 流开始前的事件（首块 / message_start）
+//   onText    —— 每收到一段文本（同时用于 token 计数）
+//   onDone    —— 正常收尾（finish 块 / message_stop）
+//   onError   —— 异常转协议内错误事件
+function streamAIAsSSE(
+  aiResponse: AsyncIterable<string | Uint8Array>,
+  hooks: {
+    heartbeat: (send: (data: string) => void) => void;
+    onStart?: (send: (data: string) => void) => void;
+    onText: (text: string, send: (data: string) => void) => void;
+    onDone: (send: (data: string) => void) => void;
+    onError: (err: any, send: (data: string) => void) => void;
+  }
+): Response {
+  const enc = new TextEncoder();
+  const responseStream = new ReadableStream({
+    async start(controller) {
+      let heartbeat: ReturnType<typeof setInterval> | null = null;
+      const send = (data: string) => controller.enqueue(enc.encode(data));
+
+      const startHeartbeat = () => {
+        if (heartbeat) clearInterval(heartbeat);
+        heartbeat = setInterval(() => hooks.heartbeat(send), 15000);
+      };
+      const stopHeartbeat = () => {
+        if (heartbeat) {
+          clearInterval(heartbeat);
+          heartbeat = null;
+        }
+      };
+
+      try {
+        hooks.onStart?.(send);
+        // 启动心跳，防止首 token 冷启动超时
+        startHeartbeat();
+        await parseSSEChunks(aiResponse, (text) => {
+          startHeartbeat(); // 收到文本，重置计时
+          hooks.onText(text, send);
+        });
+        stopHeartbeat();
+        hooks.onDone(send);
+      } catch (e: any) {
+        hooks.onError(e, send);
+      } finally {
+        stopHeartbeat();
+        controller.close();
+      }
+    },
+  });
+
+  return new Response(responseStream, {
+    headers: {
+      "Content-Type": "text/event-stream; charset=utf-8",
+      "Cache-Control": "no-cache, no-transform",
+      "Access-Control-Allow-Origin": "*",
+      "X-Accel-Buffering": "no",
+    },
+  });
+}
+
 // ===== Anthropic Messages 兼容接口：按模型 ID 分流 =====
 // @cf/* 模型走 Workers AI 转换；其余（claude-* 等）透传到 api.anthropic.com。
 // 透传分支保留 anthropic-beta / safeguards / safeguard_results，使 Claude Code
@@ -180,92 +244,53 @@ async function handleMessagesViaWorkersAI(env: Env, body: any): Promise<Response
   const messageId = `msg_${Date.now().toString(36)}`;
 
   if (stream) {
-    const responseStream = new ReadableStream({
-      async start(controller) {
-        const enc = new TextEncoder();
-        let outputTokens = 0;
-        let heartbeat: ReturnType<typeof setInterval> | null = null;
-
-        const startHeartbeat = () => {
-          if (heartbeat) clearInterval(heartbeat);
-          heartbeat = setInterval(() => {
-            // Anthropic 流式用 ping 事件防止 idle 超时
-            controller.enqueue(enc.encode(`event: ping\ndata: {"type":"ping"}\n\n`));
-          }, 15000);
-        };
-        const stopHeartbeat = () => {
-          if (heartbeat) {
-            clearInterval(heartbeat);
-            heartbeat = null;
-          }
-        };
-
-        const send = (event: string, data: any) => {
-          controller.enqueue(enc.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
-        };
-
-        try {
-          send("message_start", {
-            type: "message_start",
-            message: {
-              id: messageId,
-              type: "message",
-              role: "assistant",
-              content: [],
-              model,
-              stop_reason: null,
-              stop_sequence: null,
-              usage: { input_tokens: promptTokens, output_tokens: 0 },
-            },
-          });
-          send("content_block_start", {
-            type: "content_block_start",
-            index: 0,
-            content_block: { type: "text", text: "" },
-          });
-
-          startHeartbeat();
-          await parseSSEChunks(aiResponse as unknown as AsyncIterable<string | Uint8Array>, (text) => {
-            startHeartbeat();
-            outputTokens += estimateTokens(text);
-            send("content_block_delta", {
-              type: "content_block_delta",
-              index: 0,
-              delta: { type: "text_delta", text },
-            });
-          });
-          stopHeartbeat();
-
-          send("content_block_stop", { type: "content_block_stop", index: 0 });
-          send("message_delta", {
-            type: "message_delta",
-            delta: { stop_reason: "end_turn", stop_sequence: null },
-            usage: { output_tokens: outputTokens },
-          });
-          send("message_stop", { type: "message_stop" });
-        } catch (e: any) {
-          controller.enqueue(
-            enc.encode(
-              `event: error\ndata: ${JSON.stringify({
-                type: "error",
-                error: { type: "internal_error", message: String(e.message ?? e) },
-              })}\n\n`
-            )
-          );
-        } finally {
-          stopHeartbeat();
-          controller.close();
-        }
+    let outputTokens = 0;
+    return streamAIAsSSE(aiResponse as unknown as AsyncIterable<string | Uint8Array>, {
+      heartbeat: (send) => send(`event: ping\ndata: {"type":"ping"}\n\n`),
+      onStart: (send) => {
+        const sse = (event: string, data: any) => send(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+        sse("message_start", {
+          type: "message_start",
+          message: {
+            id: messageId,
+            type: "message",
+            role: "assistant",
+            content: [],
+            model,
+            stop_reason: null,
+            stop_sequence: null,
+            usage: { input_tokens: promptTokens, output_tokens: 0 },
+          },
+        });
+        sse("content_block_start", {
+          type: "content_block_start",
+          index: 0,
+          content_block: { type: "text", text: "" },
+        });
       },
-    });
-
-    return new Response(responseStream, {
-      headers: {
-        "Content-Type": "text/event-stream; charset=utf-8",
-        "Cache-Control": "no-cache, no-transform",
-        Connection: "keep-alive",
-        "Access-Control-Allow-Origin": "*",
-        "X-Accel-Buffering": "no",
+      onText: (text, send) => {
+        outputTokens += estimateTokens(text);
+        send(`event: content_block_delta\ndata: ${JSON.stringify({
+          type: "content_block_delta",
+          index: 0,
+          delta: { type: "text_delta", text },
+        })}\n\n`);
+      },
+      onDone: (send) => {
+        const sse = (event: string, data: any) => send(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+        sse("content_block_stop", { type: "content_block_stop", index: 0 });
+        sse("message_delta", {
+          type: "message_delta",
+          delta: { stop_reason: "end_turn", stop_sequence: null },
+          usage: { output_tokens: outputTokens },
+        });
+        sse("message_stop", { type: "message_stop" });
+      },
+      onError: (e, send) => {
+        send(`event: error\ndata: ${JSON.stringify({
+          type: "error",
+          error: { type: "internal_error", message: String(e?.message ?? e) },
+        })}\n\n`);
       },
     });
   } else {
@@ -419,104 +444,49 @@ export default {
           // ===== 流式响应分支 =====
           // 同一次 completion 的所有 chunk 共享同一个 id（OpenAI 规范）
           const completionId = `chatcmpl-${Date.now().toString(36)}`;
-          // 每个文本 chunk 都要编码，只创建一个 encoder 复用
-          const enc = new TextEncoder();
-          const responseStream = new ReadableStream({
-            async start(controller) {
-              let completionTokens = 0;
-              let heartbeat: ReturnType<typeof setInterval> | null = null;
+          const created = Math.floor(Date.now() / 1000);
 
-              const startHeartbeat = () => {
-                if (heartbeat) clearInterval(heartbeat);
-                heartbeat = setInterval(() => {
-                  controller.enqueue(enc.encode(`: heartbeat\n\n`));
-                }, 15000);
-              };
+          // OpenAI chunk 构造：统一 id/created/model，只有 delta 与 finish_reason 变化
+          const chunk = (delta: Record<string, unknown>, finishReason: string | null, usage?: any) =>
+            `data: ${JSON.stringify({
+              id: completionId,
+              object: "chat.completion.chunk",
+              created,
+              model,
+              choices: usage
+                ? []
+                : [{ index: 0, delta, finish_reason: finishReason }],
+              ...(usage ? { usage } : {}),
+            })}\n\n`;
 
-              const stopHeartbeat = () => {
-                if (heartbeat) {
-                  clearInterval(heartbeat);
-                  heartbeat = null;
-                }
-              };
+          let completionTokens = 0;
 
-              try {
-                // 发送初始块，带 role 防止客户端超时
-                const initialChunk = JSON.stringify({
-                  id: completionId,
-                  object: "chat.completion.chunk",
-                  created: Math.floor(Date.now() / 1000),
-                  model: model,
-                  choices: [{ index: 0, delta: { role: "assistant", content: "" }, finish_reason: null }],
-                });
-                controller.enqueue(enc.encode(`data: ${initialChunk}\n\n`));
-
-                // 启动心跳，防止首 token 冷启动超时
-                startHeartbeat();
-
-                await parseSSEChunks(aiResponse as unknown as AsyncIterable<string | Uint8Array>, (text) => {
-                  startHeartbeat();
-                  completionTokens += estimateTokens(text);
-
-                  const data = JSON.stringify({
-                    id: completionId,
-                    object: "chat.completion.chunk",
-                    created: Math.floor(Date.now() / 1000),
-                    model: model,
-                    choices: [{ index: 0, delta: { content: text }, finish_reason: null }],
-                  });
-                  controller.enqueue(enc.encode(`data: ${data}\n\n`));
-                });
-
-                // 无论是否请求 usage，都先发一个明确的 stop 收尾块
-                const stopChunk = JSON.stringify({
-                  id: completionId,
-                  object: "chat.completion.chunk",
-                  created: Math.floor(Date.now() / 1000),
-                  model,
-                  choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
-                });
-                controller.enqueue(enc.encode(`data: ${stopChunk}\n\n`));
-
-                // 根据客户端是否请求 include_usage，发送 usage 收尾块
-                if (includeUsage) {
-                  const finalChunk = JSON.stringify({
-                    id: completionId,
-                    object: "chat.completion.chunk",
-                    created: Math.floor(Date.now() / 1000),
-                    model,
-                    choices: [],
-                    usage: {
-                      prompt_tokens: promptTokens,
-                      completion_tokens: completionTokens,
-                      total_tokens: promptTokens + completionTokens,
-                    },
-                  });
-                  controller.enqueue(enc.encode(`data: ${finalChunk}\n\n`));
-                }
-
-                // 发送结束标记
-                controller.enqueue(enc.encode(`data: [DONE]\n\n`));
-              } catch (e: any) {
-                controller.enqueue(
-                  enc.encode(
-                    `data: ${JSON.stringify({ error: String(e.message ?? e) })}\n\n`
-                  )
-                );
-              } finally {
-                stopHeartbeat();
-                controller.close();
-              }
+          return streamAIAsSSE(aiResponse as unknown as AsyncIterable<string | Uint8Array>, {
+            // OpenAI 心跳用 SSE 注释行，客户端自动忽略
+            heartbeat: (send) => send(`: heartbeat\n\n`),
+            onStart: (send) => send(chunk({ role: "assistant", content: "" }, null)),
+            onText: (text, send) => {
+              completionTokens += estimateTokens(text);
+              send(chunk({ content: text }, null));
             },
-          });
-
-          return new Response(responseStream, {
-            headers: {
-              "Content-Type": "text/event-stream; charset=utf-8",
-              "Cache-Control": "no-cache, no-transform",
-              Connection: "keep-alive",
-              "Access-Control-Allow-Origin": "*",
-              "X-Accel-Buffering": "no",
+            onDone: (send) => {
+              // 无论是否请求 usage，都先发一个明确的 stop 收尾块
+              send(chunk({}, "stop"));
+              // 根据客户端是否请求 include_usage，发送 usage 收尾块
+              if (includeUsage) {
+                send(
+                  chunk({}, "stop", {
+                    prompt_tokens: promptTokens,
+                    completion_tokens: completionTokens,
+                    total_tokens: promptTokens + completionTokens,
+                  })
+                );
+              }
+              // 发送结束标记
+              send(`data: [DONE]\n\n`);
+            },
+            onError: (e, send) => {
+              send(`data: ${JSON.stringify({ error: String(e?.message ?? e) })}\n\n`);
             },
           });
         } else {
