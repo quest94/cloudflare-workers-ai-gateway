@@ -661,7 +661,7 @@ async function handleMessagesViaWorkersAI(env: Env, body: any): Promise<Response
 
   // Anthropic content 可能是 string 或 [{type:"text"},{type:"tool_use"},{type:"tool_result"}]
   for (const m of body.messages ?? []) {
-    if (!m || typeof m !== "object") continue; // 数组含 null/原始值时跳过，避免访问属性抛 TypeError
+    if (!m || typeof m !== "object" || Array.isArray(m)) continue; // 数组含 null/原始值/嵌套数组时跳过，避免访问属性抛 TypeError
     let content: string;
     if (typeof m.content === "string") {
       content = m.content;
