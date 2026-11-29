@@ -18,6 +18,65 @@ const CONNECT_TIMEOUT_MS = 30_000;
 // 避免流式分支每个 chunk 都重建 RegExp 对象
 const CJK_RE = /[一-鿿぀-ヿ가-힯]/g;
 
+// 请求体大小上限：防恶意大 body 白耗 Worker CPU/内存（10MB）
+const MAX_BODY_BYTES = 10 * 1024 * 1024;
+
+// /v1/models 的静态模型列表：提到模块级，避免每次请求重建 7 个对象
+const MODELS = {
+  object: "list",
+  data: [
+    {
+      id: "@cf/qwen/qwen3-30b-a3b-fp8",
+      object: "model",
+      created: 1677610602,
+      owned_by: "qwen",
+      // 极致省：MoE仅3B激活，免费额度撑最久
+    },
+    {
+      id: "@cf/zai-org/glm-4.7-flash",
+      object: "model",
+      created: 1677610602,
+      owned_by: "zai-org",
+      // 首选：原生多轮工具调用，对Claude Code最友好
+    },
+    {
+      id: "@cf/qwen/qwen2.5-coder-32b-instruct",
+      object: "model",
+      created: 1677610602,
+      owned_by: "qwen",
+      // 编程专用：写代码场景
+    },
+    {
+      id: "@cf/google/gemma-4-26b-a4b-it",
+      object: "model",
+      created: 1677610602,
+      owned_by: "google",
+      // 便宜且质量在线
+    },
+    {
+      id: "@cf/openai/gpt-oss-20b",
+      object: "model",
+      created: 1677610602,
+      owned_by: "openai",
+      // 推理/agent能力强的开源权重
+    },
+    {
+      id: "@cf/mistralai/mistral-small-3.1-24b-instruct",
+      object: "model",
+      created: 1677610602,
+      owned_by: "mistralai",
+      // 多模态，稍贵
+    },
+    {
+      id: "@cf/meta/llama-3.1-8b-instruct-awq",
+      object: "model",
+      created: 1677610602,
+      owned_by: "meta",
+      // 纯学习够，工具调用较弱
+    },
+  ],
+};
+
 // 启发式 token 估算（中日韩字符约 1 token，其他字符 0.25 token）
 function estimateTokens(text: string): number {
   if (!text) return 0;
@@ -294,7 +353,7 @@ function streamAIAsSSE(
             if (cancelled) return false;
             lastActivity = Date.now();
             armStall();
-            hooks.onToolCalls?.(toolCalls, send);
+            return hooks.onToolCalls?.(toolCalls, send);
           }
         );
         if (!cancelled) hooks.onDone(send);
@@ -483,9 +542,8 @@ async function proxyToAnthropic(
   const beta = request.headers.get("anthropic-beta");
   if (beta) headers.set("anthropic-beta", beta);
   headers.set("anthropic-version", request.headers.get("anthropic-version") ?? "2023-06-01");
-  // 网关统一凭证：覆盖客户端凭证
+  // 网关统一凭证：覆盖客户端凭证（Anthropic 认 x-api-key 即可）
   headers.set("x-api-key", env.ANTHROPIC_API_KEY);
-  headers.set("Authorization", `Bearer ${env.ANTHROPIC_API_KEY}`);
   headers.set("Content-Type", "application/json");
   // Claude Platform on AWS 需要
   const wsId = request.headers.get("anthropic-workspace-id");
@@ -554,9 +612,13 @@ async function proxyToAnthropic(
     }
   }
   responseHeaders.set("Access-Control-Allow-Origin", "*");
-  // 让浏览器 JS 能读到这些排障 / 限流头，否则 CORS 下对 JS 不可见
+  // 让浏览器 JS 能读到这些排障 / 限流头，否则 CORS 下对 JS 不可见。
+  // Expose-Headers 不支持前缀通配符，anthropic-ratelimit-unified-* 必须显式列出
   responseHeaders.set("Access-Control-Expose-Headers",
-    "request-id, retry-after, x-should-retry, anthropic-ratelimit-unified-*");
+    "request-id, retry-after, x-should-retry, " +
+    "anthropic-ratelimit-unified-requests-limit, anthropic-ratelimit-unified-requests-remaining, " +
+    "anthropic-ratelimit-unified-requests-reset, anthropic-ratelimit-unified-tokens-limit, " +
+    "anthropic-ratelimit-unified-tokens-remaining, anthropic-ratelimit-unified-tokens-reset");
 
   return new Response(resp.body, {
     status: resp.status,
@@ -577,7 +639,10 @@ async function handleMessagesViaWorkersAI(env: Env, body: any): Promise<Response
       typeof body.system === "string"
         ? body.system
         : Array.isArray(body.system)
-          ? body.system.filter((s: any) => s.type === "text").map((s: any) => s.text).join("\n")
+          ? body.system
+              .filter((s: any) => s.type === "text")
+              .map((s: any) => (typeof s.text === "string" ? s.text : ""))
+              .join("\n")
           : "";
     if (sysText) aiMessages.push({ role: "system", content: sysText });
   }
@@ -590,9 +655,10 @@ async function handleMessagesViaWorkersAI(env: Env, body: any): Promise<Response
     } else if (Array.isArray(m.content)) {
       content = m.content
         .map((c: any) => {
-          if (c.type === "text") return c.text ?? "";
+          if (c.type === "text") return typeof c.text === "string" ? c.text : "";
           // 保留工具名：裸 JSON 无头无尾，模型无从知道这是什么调用
-          if (c.type === "tool_use") return `Tool call: ${c.name ?? "unknown"}(${JSON.stringify(c.input ?? {})})`;
+          if (c.type === "tool_use")
+            return `Tool call: ${typeof c.name === "string" && c.name ? c.name : "unknown"}(${JSON.stringify(c.input ?? {})})`;
           if (c.type === "tool_result") {
             // tool_result.content 可能是 string 或 [{type:"text",text}]（Claude Code 常用数组形式）
             return extractText(c.content);
@@ -753,140 +819,101 @@ export default {
 async function handleRequest(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
 
-    // 健康检查：置于鉴权之前，外部拨测（uptime monitor）无需携带凭证即可探活
-    if (url.pathname === "/health") {
-      return new Response("OK", { status: 200 });
-    }
+  // 健康检查：置于鉴权之前，外部拨测（uptime monitor）无需携带凭证即可探活
+  if (url.pathname === "/health") {
+    return new Response("OK", { status: 200 });
+  }
 
-    // CORS 预检处理：置于鉴权之前——浏览器预检请求不会携带凭证头，
-    // 若先鉴权会把所有浏览器客户端挡在门外。
-    if (request.method === "OPTIONS") {
-      return new Response(null, {
-        headers: {
-          "Access-Control-Allow-Origin": "*",
-          "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-          "Access-Control-Allow-Headers":
-            "Content-Type, Authorization, anthropic-beta, anthropic-version, anthropic-workspace-id, x-api-key",
+  // CORS 预检处理：置于鉴权之前——浏览器预检请求不会携带凭证头，
+  // 若先鉴权会把所有浏览器客户端挡在门外。
+  if (request.method === "OPTIONS") {
+    return new Response(null, {
+      headers: {
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+        "Access-Control-Allow-Headers":
+          "Content-Type, Authorization, anthropic-beta, anthropic-version, anthropic-workspace-id, x-api-key",
         // 允许浏览器缓存预检结果一天，免去每次请求前的额外 OPTIONS 往返
         "Access-Control-Max-Age": "86400",
-        },
-      });
-    }
+      },
+    });
+  }
 
-    // 基础认证检查（如果设置了 API_KEY）。
-    // 同时接受 Authorization: Bearer（OpenAI 习惯）与 x-api-key（Anthropic 习惯，Claude Code 用后者）。
-    if (env.API_KEY) {
-      const apiKey =
-        request.headers.get("Authorization")?.replace(/^Bearer\s+/, "") ??
-        request.headers.get("x-api-key");
-      if (!apiKey || !safeEqual(apiKey, env.API_KEY)) {
-        // 错误格式按接口区分：/v1/messages 的客户端期待 Anthropic 错误结构
-        if (url.pathname === "/v1/messages") {
-          return errorResponse(401, {
-            type: "error",
-            error: { type: "authentication_error", message: "Incorrect API key" },
-          });
-        }
-        return errorResponse(401, { error: { message: "Incorrect API key", type: "invalid_request_error" } });
-      }
-    }
-
-    // 1. 模型列表接口 (OpenAI 兼容)
-    if (url.pathname === "/v1/models" && request.method === "GET") {
-      const models = {
-        object: "list",
-        data: [
-          {
-            id: "@cf/qwen/qwen3-30b-a3b-fp8",
-            object: "model",
-            created: 1677610602,
-            owned_by: "qwen",
-            // 极致省：MoE仅3B激活，免费额度撑最久
-          },
-          {
-            id: "@cf/zai-org/glm-4.7-flash",
-            object: "model",
-            created: 1677610602,
-            owned_by: "zai-org",
-            // 首选：原生多轮工具调用，对Claude Code最友好
-          },
-          {
-            id: "@cf/qwen/qwen2.5-coder-32b-instruct",
-            object: "model",
-            created: 1677610602,
-            owned_by: "qwen",
-            // 编程专用：写代码场景
-          },
-          {
-            id: "@cf/google/gemma-4-26b-a4b-it",
-            object: "model",
-            created: 1677610602,
-            owned_by: "google",
-            // 便宜且质量在线
-          },
-          {
-            id: "@cf/openai/gpt-oss-20b",
-            object: "model",
-            created: 1677610602,
-            owned_by: "openai",
-            // 推理/agent能力强的开源权重
-          },
-          {
-            id: "@cf/mistralai/mistral-small-3.1-24b-instruct",
-            object: "model",
-            created: 1677610602,
-            owned_by: "mistralai",
-            // 多模态，稍贵
-          },
-          {
-            id: "@cf/meta/llama-3.1-8b-instruct-awq",
-            object: "model",
-            created: 1677610602,
-            owned_by: "meta",
-            // 纯学习够，工具调用较弱
-          },
-        ],
-      };
-      return new Response(JSON.stringify(models), {
-        headers: { "Content-Type": "application/json; charset=utf-8" },
-      });
-    }
-
-    // 2. 文本生成接口
-    if (url.pathname === "/v1/chat/completions" && request.method === "POST") {
-      let body: any;
-      try {
-        body = await request.json() as any;
-      } catch {
-        // 坏 JSON 是客户端问题，应 400 而非 500
-        return errorResponse(400, { error: { message: "Invalid JSON", type: "invalid_request_error" } });
-      }
-      try {
-        const { model, messages, stream = false, stream_options } = body;
-
-        // 简单的请求参数校验
-        if (!model || !messages || !Array.isArray(messages)) {
-          return errorResponse(400, { error: { message: "model and messages are required, messages must be an array", type: "invalid_request_error" } });
-        }
-
-        // 检查是否需要返回 usage
-        const includeUsage = stream_options?.include_usage === true;
-
-        let promptTokens = 0;
-        for (const msg of messages) {
-          promptTokens += estimateTokens(extractText(msg.content));
-        }
-
-        // 透传采样参数与 tools（buildAIOptions 内部有值才带）；
-        // OpenAI tools 格式正是 Workers AI / vLLM 期望的格式，直接透传
-        const aiOptions = buildAIOptions(body, messages.map((m: any) => ({
-          role: m.role,
-          content: extractText(m.content),
-        })), {
-          tools: Array.isArray(body.tools) && body.tools.length ? body.tools : undefined,
-          // OpenAI 的 tool_choice 语义与 Workers AI / vLLM 一致（auto / none / required / 具名），直接透传
-          tool_choice: body.tool_choice,
+  // 基础认证检查（如果设置了 API_KEY）。
+  // 同时接受 Authorization: Bearer（OpenAI 习惯）与 x-api-key（Anthropic 习惯，Claude Code 用后者）。
+  if (env.API_KEY) {
+    const apiKey =
+      request.headers.get("Authorization")?.replace(/^Bearer\s+/, "") ??
+      request.headers.get("x-api-key");
+    if (!apiKey || !safeEqual(apiKey, env.API_KEY)) {
+      // 错误格式按接口区分：/v1/messages 的客户端期待 Anthropic 错误结构
+      if (url.pathname === "/v1/messages") {
+        return errorResponse(401, {
+          type: "error",
+          error: { type: "authentication_error", message: "Incorrect API key" },
         });
+      }
+      return errorResponse(401, { error: { message: "Incorrect API key", type: "invalid_request_error" } });
+    }
+  }
+
+  // 请求体大小上限：防恶意大 body 白耗 Worker CPU/内存。仅在声明 content-length 时拦截，
+  // 缺失（chunked 无长度）时无法提前拦，属防御性兜底。
+  if (request.method === "POST") {
+    const len = Number(request.headers.get("content-length"));
+    if (Number.isFinite(len) && len > MAX_BODY_BYTES) {
+      if (url.pathname === "/v1/messages") {
+        return errorResponse(413, {
+          type: "error",
+          error: { type: "invalid_request_error", message: "payload too large" },
+        });
+      }
+      return errorResponse(413, { error: { message: "payload too large", type: "invalid_request_error" } });
+    }
+  }
+
+  // 1. 模型列表接口 (OpenAI 兼容)
+  if (url.pathname === "/v1/models" && request.method === "GET") {
+    return new Response(JSON.stringify(MODELS), {
+      headers: { "Content-Type": "application/json; charset=utf-8" },
+    });
+  }
+
+  // 2. 文本生成接口
+  if (url.pathname === "/v1/chat/completions" && request.method === "POST") {
+    let body: any;
+    try {
+      body = await request.json() as any;
+    } catch {
+      // 坏 JSON 是客户端问题，应 400 而非 500
+      return errorResponse(400, { error: { message: "Invalid JSON", type: "invalid_request_error" } });
+    }
+    try {
+      const { model, messages, stream = false, stream_options } = body;
+
+      // 简单的请求参数校验
+      if (!model || !messages || !Array.isArray(messages)) {
+        return errorResponse(400, { error: { message: "model and messages are required, messages must be an array", type: "invalid_request_error" } });
+      }
+
+      // 检查是否需要返回 usage
+      const includeUsage = stream_options?.include_usage === true;
+
+      let promptTokens = 0;
+      for (const msg of messages) {
+        promptTokens += estimateTokens(extractText(msg.content));
+      }
+
+      // 透传采样参数与 tools（buildAIOptions 内部有值才带）；
+      // OpenAI tools 格式正是 Workers AI / vLLM 期望的格式，直接透传
+      const aiOptions = buildAIOptions(body, messages.map((m: any) => ({
+        role: m.role,
+        content: extractText(m.content),
+      })), {
+        tools: Array.isArray(body.tools) && body.tools.length ? body.tools : undefined,
+        // OpenAI 的 tool_choice 语义与 Workers AI / vLLM 一致（auto / none / required / 具名），直接透传
+        tool_choice: body.tool_choice,
+      });
 
         // 执行 Workers AI 推理（始终开启流式接收，前端按需处理）
         // @ts-ignore
@@ -927,15 +954,17 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
               // 转成 OpenAI 增量格式直接下发，槽位序号兜底补上（客户端 SDK 靠它累积多个调用）
               const slots = accumulateToolCalls(toolCallStore, toolCalls);
               send(chunk({
-                tool_calls: toolCalls.map((tc: any, i: number) => ({
-                  index: slots[i] ?? i,
-                  id: tc.id,
-                  type: "function",
-                  function: {
-                    name: tc.function?.name,
-                    arguments: tc.function?.arguments,
-                  },
-                })),
+                tool_calls: toolCalls.map((tc: any, i: number) => {
+                  const slot = slots[i] ?? i;
+                  return {
+                    index: slot,
+                    // vLLM 形态的增量可能不带 id，从累积槽位取回补的稳定 id，
+                    // 客户端 SDK 靠 id 归并同一调用的多个增量，undefined 会导致归并错误/丢失
+                    id: toolCallStore[slot]?.id ?? tc.id ?? genId("call"),
+                    type: "function",
+                    function: { name: tc.function?.name, arguments: tc.function?.arguments },
+                  };
+                }),
               }, null));
             },
             onDone: (send) => {
