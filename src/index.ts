@@ -504,6 +504,13 @@ async function handleMessages(request: Request, env: Env): Promise<Response> {
   // 读取原始 body 文本：透传分支需原样转发（保留 safeguards 等所有字段），
   // 转换分支需解析出 model 做分流。
   const bodyText = await request.text();
+  // chunked 无 content-length 时前面的 content-length 拦截会漏过，这里补一道防御性检查
+  if (bodyText.length > MAX_BODY_BYTES) {
+    return errorResponse(413, {
+      type: "error",
+      error: { type: "invalid_request_error", message: "payload too large" },
+    });
+  }
   let body: any;
   try {
     body = JSON.parse(bodyText);
@@ -932,8 +939,15 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
   // 2. 文本生成接口
   if (url.pathname === "/v1/chat/completions" && request.method === "POST") {
     let body: any;
+    const bodyText = await request.text();
+    // chunked 无 content-length 时前面的 content-length 拦截会漏过，这里补一道：
+    // 文本已读入内存，但能省掉后续 JSON.parse 与 AI.run 的 CPU。length 是 UTF-16 码元数，
+    // 对中文会低估 3 倍，但对超大 body 拦截仍有效（主防线是 content-length）。
+    if (bodyText.length > MAX_BODY_BYTES) {
+      return errorResponse(413, { error: { message: "payload too large", type: "invalid_request_error" } });
+    }
     try {
-      body = await request.json() as any;
+      body = JSON.parse(bodyText);
     } catch {
       // 坏 JSON 是客户端问题，应 400 而非 500
       return errorResponse(400, { error: { message: "Invalid JSON", type: "invalid_request_error" } });
@@ -945,8 +959,8 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
     try {
       const { model, messages, stream = false, stream_options } = body;
 
-      // 简单的请求参数校验
-      if (!model || !messages || !Array.isArray(messages)) {
+      // 简单的请求参数校验：model 必须是非空字符串（对象/数组是 truthy 会漏过 !model）
+      if (typeof model !== "string" || !model || !messages || !Array.isArray(messages)) {
         return errorResponse(400, { error: { message: "model and messages are required, messages must be an array", type: "invalid_request_error" } });
       }
 
@@ -1067,7 +1081,8 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
             send(`data: [DONE]\n\n`);
           },
           onError: (e, send) => {
-            send(`data: ${JSON.stringify({ error: String(e?.message ?? e) })}\n\n`);
+            // 与非流式 errorResponse 对齐：error 应为对象，部分 SDK 按 error.message 取，字符串会让其报错
+            send(`data: ${JSON.stringify({ error: { message: String(e?.message ?? e), type: "api_error" } })}\n\n`);
           },
         });
       } else {
