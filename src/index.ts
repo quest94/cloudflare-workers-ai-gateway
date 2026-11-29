@@ -315,31 +315,26 @@ function streamAIAsSSE(
         if (!cancelled) controller.enqueue(enc.encode(data));
       };
       let lastActivity = Date.now();
-      // 心跳 timer 只建一次：静默超过 15 秒才补发心跳，避免逐 chunk 重建 timer。
-      // tick 间隔降到 1s：若按 HEARTBEAT_MS 间隔 tick，采样抖动会让最坏延迟接近 2 倍，
-      // 空检查开销对 Worker 可忽略
-      const heartbeat = setInterval(() => {
-        if (Date.now() - lastActivity >= HEARTBEAT_MS) hooks.heartbeat(send);
-      }, 1_000);
-      const stopHeartbeat = () => clearInterval(heartbeat);
-
-      // 兜底：静默超过 STALL_TIMEOUT_MS 视为上游挂死（心跳只会让连接一直空转），
-      // 发协议内 error 事件并终止流，客户端可以据此重试
-      let stallTimer: ReturnType<typeof setTimeout> | undefined;
-      const armStall = () => {
-        clearTimeout(stallTimer);
-        stallTimer = setTimeout(() => {
-          if (cancelled) return;
+      // 心跳与挂死兜底合并到同一个 1s tick：静默超过 HEARTBEAT_MS 补发心跳，
+      // 超过 STALL_TIMEOUT_MS 发协议内 error 并终止。相比「每次 chunk 重建 stall timer」
+      // 少一个变量、免高频 chunk 下的 clearTimeout/setTimeout，1s 采样抖动对 300s 阈值可忽略。
+      let tick: ReturnType<typeof setInterval> | undefined;
+      const stopTick = () => clearInterval(tick);
+      tick = setInterval(() => {
+        if (cancelled) return;
+        const idle = Date.now() - lastActivity;
+        if (idle >= STALL_TIMEOUT_MS) {
           hooks.onError(new Error(`Workers AI stream stalled for over ${STALL_TIMEOUT_MS}ms`), send);
           // 置位 cancelled：阻止后续 onDone / onText 再写入已关闭的流
           cancelled = true;
-          stopHeartbeat();
+          stopTick();
           safeReturn(aiResponse);
           // close 抛 TypeError 说明流已被客户端取消，静默吞掉
           try { controller.close(); } catch { /* 流已被客户端取消 */ }
-        }, STALL_TIMEOUT_MS);
-      };
-      armStall();
+        } else if (idle >= HEARTBEAT_MS) {
+          hooks.heartbeat(send);
+        }
+      }, 1_000);
 
       try {
         hooks.onStart?.(send);
@@ -348,13 +343,11 @@ function streamAIAsSSE(
           (text) => {
             if (cancelled) return false; // 客户端已断开，停止消费剩余输出
             lastActivity = Date.now();
-            armStall(); // 收到输出说明上游活着，重置挂死兜底计时
             hooks.onText(text, send);
           },
           (toolCalls) => {
             if (cancelled) return false;
             lastActivity = Date.now();
-            armStall();
             return hooks.onToolCalls?.(toolCalls, send);
           }
         );
@@ -362,8 +355,7 @@ function streamAIAsSSE(
       } catch (e: any) {
         hooks.onError(e, send);
       } finally {
-        stopHeartbeat();
-        clearTimeout(stallTimer);
+        stopTick();
         // cancel() 之后 close 会抛 TypeError，静默吞掉即可
         try { controller.close(); } catch { /* 流已被客户端取消 */ }
       }
@@ -649,7 +641,7 @@ async function handleMessagesViaWorkersAI(env: Env, body: any): Promise<Response
         ? body.system
         : Array.isArray(body.system)
           ? body.system
-              .filter((s: any) => s.type === "text")
+              .filter((s: any) => s && s.type === "text")
               .map((s: any) => (typeof s.text === "string" ? s.text : ""))
               .join("\n")
           : "";
@@ -707,6 +699,8 @@ async function handleMessagesViaWorkersAI(env: Env, body: any): Promise<Response
     let outputTokens = 0;
     // 工具调用按流式增量累积，收尾时整段转成 Anthropic tool_use block
     const toolCallStore: AccumulatedToolCall[] = [];
+    // text block 延迟到首个文本到达才发，纯 tool_use 响应不残留空 text block
+    let textBlockStarted = false;
     const sse = (send: (data: string) => void, event: string, data2: any) =>
       send(`event: ${event}\ndata: ${JSON.stringify(data2)}\n\n`);
     return streamAIAsSSE(aiResponse as unknown as AsyncIterable<string | Uint8Array>, {
@@ -725,13 +719,17 @@ async function handleMessagesViaWorkersAI(env: Env, body: any): Promise<Response
             usage: { input_tokens: promptTokens, output_tokens: 0 },
           },
         });
-        sse(send, "content_block_start", {
-          type: "content_block_start",
-          index: 0,
-          content_block: { type: "text", text: "" },
-        });
       },
       onText: (text, send) => {
+        if (!textBlockStarted) {
+          // 延迟到首个文本到达才发 text block：纯 tool_use 响应不残留空 text block
+          sse(send, "content_block_start", {
+            type: "content_block_start",
+            index: 0,
+            content_block: { type: "text", text: "" },
+          });
+          textBlockStarted = true;
+        }
         outputTokens += estimateTokens(text);
         sse(send, "content_block_delta", {
           type: "content_block_delta",
@@ -740,28 +738,36 @@ async function handleMessagesViaWorkersAI(env: Env, body: any): Promise<Response
         });
       },
       onToolCalls: (toolCalls) => {
-        // 静默累积：文本块已开始，工具调用作为后续 content block 在 onDone 中补发
+        // 静默累积：工具调用作为后续 content block 在 onDone 中补发
         accumulateToolCalls(toolCallStore, toolCalls);
       },
       onDone: (send) => {
         const tools = validToolCalls(toolCallStore);
         // 工具调用 token 只按最终累积结果计一次，增量重发形态下逐段累加会重复计数
         outputTokens += estimateToolTokens(tools);
-        sse(send, "content_block_stop", { type: "content_block_stop", index: 0 });
+        if (textBlockStarted) {
+          sse(send, "content_block_stop", { type: "content_block_stop", index: 0 });
+        } else if (!tools.length) {
+          // 全程无文本也无工具调用：协议要求 content 至少一个块，补空 text block
+          sse(send, "content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } });
+          sse(send, "content_block_stop", { type: "content_block_stop", index: 0 });
+        }
         if (tools.length) {
-          // 有工具调用时，stop_reason 按协议应为 tool_use
+          // 有工具调用时 stop_reason 按协议应为 tool_use；
+          // 无文本时 tool_use 独占 index 0，有文本时从 index 1 续排
+          const baseIndex = textBlockStarted ? 1 : 0;
           tools.forEach((t, i) => {
             sse(send, "content_block_start", {
               type: "content_block_start",
-              index: 1 + i,
+              index: baseIndex + i,
               content_block: { type: "tool_use", id: t.id || genId("toolu"), name: t.name, input: {} },
             });
             sse(send, "content_block_delta", {
               type: "content_block_delta",
-              index: 1 + i,
+              index: baseIndex + i,
               delta: { type: "input_json_delta", partial_json: t.arguments },
             });
-            sse(send, "content_block_stop", { type: "content_block_stop", index: 1 + i });
+            sse(send, "content_block_stop", { type: "content_block_stop", index: baseIndex + i });
           });
         }
         sse(send, "message_delta", {
