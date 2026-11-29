@@ -97,7 +97,8 @@ function extractText(content: any): string {
   if (Array.isArray(content))
     return content
       .filter((c: any) => c?.type === "text")
-      .map((c: any) => c?.text ?? "")
+      // 只取 string 类型的 text：数字/对象会被 join 隐式转成 "[object Object]" 混入文本
+      .map((c: any) => (typeof c?.text === "string" ? c.text : ""))
       .join("\n");
   return "";
 }
@@ -204,11 +205,13 @@ function convertAnthropicTools(tools: any): unknown {
 }
 
 // Anthropic tool_choice → OpenAI 语义（Workers AI 后端 vLLM 兼容）：
-// auto→auto，any→required，tool→具名 function。不支持的值返回 undefined 交给模型默认。
+// auto→auto，any→required，tool→具名 function，none→none（显式禁用工具）。
+// 不支持的值返回 undefined 交给模型默认。
 function convertAnthropicToolChoice(tc: any): unknown {
   if (!tc || typeof tc !== "object") return undefined;
   if (tc.type === "auto") return "auto";
   if (tc.type === "any") return "required";
+  if (tc.type === "none") return "none";
   if (tc.type === "tool" && tc.name) return { type: "function", function: { name: tc.name } };
   return undefined;
 }
@@ -311,7 +314,13 @@ function streamAIAsSSE(
   const responseStream = new ReadableStream({
     async start(controller) {
       const send = (data: string) => {
-        if (!cancelled) controller.enqueue(enc.encode(data));
+        // enqueue 在流已关闭/客户端断开竞态下会抛 TypeError，吞掉避免二次 enqueue 形成 unhandled rejection
+        if (cancelled) return;
+        try {
+          controller.enqueue(enc.encode(data));
+        } catch {
+          cancelled = true;
+        }
       };
       let lastActivity = Date.now();
       let lastHeartbeat = Date.now();
@@ -1025,13 +1034,14 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
             send(chunk({
               tool_calls: toolCalls.map((tc: any, i: number) => {
                 const slot = slots[i] ?? i;
+                const fn = tc?.function;
                 return {
                   index: slot,
                   // vLLM 形态的增量可能不带 id，从累积槽位取回补的稳定 id，
                   // 客户端 SDK 靠 id 归并同一调用的多个增量，undefined 会导致归并错误/丢失
-                  id: toolCallStore[slot]?.id ?? tc.id ?? genId("call"),
+                  id: toolCallStore[slot]?.id ?? tc?.id ?? genId("call"),
                   type: "function",
-                  function: { name: tc.function?.name, arguments: tc.function?.arguments },
+                  function: { name: fn?.name, arguments: fn?.arguments },
                 };
               }),
             }, null));
