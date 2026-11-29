@@ -719,6 +719,8 @@ async function handleMessagesViaWorkersAI(env: Env, body: any): Promise<Response
 
   if (stream) {
     let outputTokens = 0;
+    // 累积原始文本，收尾一次性估算 token：逐段 ceil 会系统性高估（每段不足 4 字符也 ceil 到 1）
+    let rawText = "";
     // 工具调用按流式增量累积，收尾时整段转成 Anthropic tool_use block
     const toolCallStore: AccumulatedToolCall[] = [];
     // text block 延迟到首个文本到达才发，纯 tool_use 响应不残留空 text block
@@ -752,7 +754,7 @@ async function handleMessagesViaWorkersAI(env: Env, body: any): Promise<Response
           });
           textBlockStarted = true;
         }
-        outputTokens += estimateTokens(text);
+        rawText += text;
         sse(send, "content_block_delta", {
           type: "content_block_delta",
           index: 0,
@@ -765,8 +767,9 @@ async function handleMessagesViaWorkersAI(env: Env, body: any): Promise<Response
       },
       onDone: (send) => {
         const tools = validToolCalls(toolCallStore);
-        // 工具调用 token 只按最终累积结果计一次，增量重发形态下逐段累加会重复计数
-        outputTokens += estimateToolTokens(tools);
+        // 工具调用 token 只按最终累积结果计一次，增量重发形态下逐段累加会重复计数；
+        // 文本 token 也按完整文本一次性估算，避免逐段 ceil 高估
+        outputTokens = estimateTokens(rawText) + estimateToolTokens(tools);
         if (textBlockStarted) {
           sse(send, "content_block_stop", { type: "content_block_stop", index: 0 });
         } else if (!tools.length) {
@@ -1003,6 +1006,8 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
           })}\n\n`;
 
         let completionTokens = 0;
+        // 累积原始文本，收尾一次性估算 token：逐段 ceil 会系统性高估
+        let rawText = "";
         // 工具调用按流式增量累积，收尾时整段以 finish_reason:"tool_calls" 输出
         const toolCallStore: AccumulatedToolCall[] = [];
 
@@ -1011,7 +1016,7 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
           heartbeat: (send) => send(`: heartbeat\n\n`),
           onStart: (send) => send(chunk({ role: "assistant", content: "" }, null)),
           onText: (text, send) => {
-            completionTokens += estimateTokens(text);
+            rawText += text;
             send(chunk({ content: text }, null));
           },
           onToolCalls: (toolCalls, send) => {
@@ -1033,8 +1038,9 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
           },
           onDone: (send) => {
             const tools = validToolCalls(toolCallStore);
-            // 工具调用 token 只按最终累积结果计一次，增量重发形态下逐段累加会重复计数
-            completionTokens += estimateToolTokens(tools);
+            // 工具调用 token 只按最终累积结果计一次，增量重发形态下逐段累加会重复计数；
+            // 文本 token 也按完整文本一次性估算，避免逐段 ceil 高估
+            completionTokens = estimateTokens(rawText) + estimateToolTokens(tools);
             // 无论是否请求 usage，都先发一个明确的收尾块（工具调用则以 tool_calls 结束）
             send(chunk({}, tools.length ? "tool_calls" : "stop"));
             // 根据客户端是否请求 include_usage，发送 usage 收尾块
@@ -1077,7 +1083,8 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
               index: 0,
               message: {
                 role: "assistant",
-                content: fullText || null,
+                // 无工具调用时 content 按规范应为字符串（可空串）；仅工具调用时允许 null
+                content: fullText || (tools.length ? null : ""),
                 // 有工具调用时按规范补 tool_calls 数组，content 允许为 null
                 ...(tools.length
                   ? {
