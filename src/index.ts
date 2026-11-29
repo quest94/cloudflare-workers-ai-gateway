@@ -242,6 +242,21 @@ async function parseSSEChunks(
 ) {
   const decoder = new TextDecoder();
   let buffer = "";
+  // 单行数据的统一处理：解析 JSON、抽取文本与工具调用增量。
+  // 返回 false 表示上游应停止消费（客户端已断开）。循环内与结尾 flush 共用，
+  // 避免两处解析逻辑漂移。
+  const processData = (data: string): boolean => {
+    try {
+      const { text, toolCalls } = extractChunk(JSON.parse(data));
+      // onText 返回 false 表示停止消费（客户端已断开），提前结束上游迭代
+      if (text && onText(text) === false) return false;
+      // 工具调用增量（vLLM 式流式 tool_calls），交给上层按协议转换
+      if (onToolCalls && toolCalls?.length && onToolCalls(toolCalls) === false) return false;
+    } catch {
+      // 忽略非 JSON 行
+    }
+    return true;
+  };
   for await (const chunk of rawChunks) {
     // stream: true —— 跨 chunk 的多字节 UTF-8 字符（如中文 3 字节）由 decoder 内部缓存续接，
     // 否则字符恰好被拆在 chunk 边界会解码成 U+FFFD 乱码
@@ -255,15 +270,7 @@ async function parseSSEChunks(
       if (trimmed === "data: [DONE]") continue;
       const data = trimmed.replace(/^data:\s*/, "");
       if (!data) continue;
-      try {
-        const { text, toolCalls } = extractChunk(JSON.parse(data));
-        // onText 返回 false 表示停止消费（客户端已断开），提前结束上游迭代
-        if (text && onText(text) === false) return;
-        // 工具调用增量（vLLM 式流式 tool_calls），交给上层按协议转换
-        if (onToolCalls && toolCalls?.length && onToolCalls(toolCalls) === false) return;
-      } catch {
-        // 忽略非 JSON 行
-      }
+      if (!processData(data)) return;
     }
   }
   // flush decoder 内部缓存的多字节残尾（正常流不会有多余字节，防御性收尾）
@@ -274,15 +281,7 @@ async function parseSSEChunks(
     const trimmed = buffer.trim();
     if (trimmed && !trimmed.startsWith(":") && trimmed !== "data: [DONE]") {
       const data = trimmed.replace(/^data:\s*/, "");
-      if (data) {
-        try {
-          const { text, toolCalls } = extractChunk(JSON.parse(data));
-          if (text && onText(text) === false) return;
-          if (onToolCalls && toolCalls?.length && onToolCalls(toolCalls) === false) return;
-        } catch {
-          // 忽略非 JSON 行
-        }
-      }
+      if (data) processData(data);
     }
   }
 }
@@ -692,6 +691,14 @@ async function handleMessagesViaWorkersAI(env: Env, body: any): Promise<Response
     0
   );
 
+  // 过滤后消息为空（messages: [] 或无 system）时，下游 Workers AI 会报 500，应 400
+  if (!aiMessages.length) {
+    return errorResponse(400, {
+      type: "error",
+      error: { type: "invalid_request_error", message: "messages must not be empty" },
+    });
+  }
+
   const aiOptions = buildAIOptions(
     body,
     aiMessages,
@@ -947,6 +954,11 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
       let promptTokens = 0;
       for (const m of aiMessages) {
         promptTokens += estimateTokens(m.content);
+      }
+
+      // 过滤后消息为空（messages: [] 或全为非法元素）时，下游 Workers AI 会报 500，应 400
+      if (!aiMessages.length) {
+        return errorResponse(400, { error: { message: "messages must not be empty", type: "invalid_request_error" } });
       }
 
       // 透传采样参数与 tools（buildAIOptions 内部有值才带）；
