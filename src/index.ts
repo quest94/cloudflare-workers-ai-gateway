@@ -946,10 +946,18 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
       );
 
       // 一次 extractText 复用给 token 计数与 AI 调用，避免每个消息抽取两遍文本
-      const aiMessages = validMessages.map((m: any) => ({
-        role: m.role,
-        content: extractText(m.content),
-      }));
+      const aiMessages = validMessages.map((m: any) => {
+        let content = extractText(m.content);
+        // assistant 的工具调用历史在 message.tool_calls 字段（此时 content 为 null），
+        // 不补进文本会导致多轮工具调用上下文断裂——模型看不到自己上一轮调用了什么
+        if (Array.isArray(m.tool_calls) && m.tool_calls.length) {
+          const calls = m.tool_calls
+            .map((tc: any) => `Tool call: ${tc?.function?.name ?? "unknown"}(${tc?.function?.arguments ?? ""})`)
+            .join("\n");
+          content = content ? `${content}\n${calls}` : calls;
+        }
+        return { role: m.role, content };
+      });
 
       let promptTokens = 0;
       for (const m of aiMessages) {
