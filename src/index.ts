@@ -32,9 +32,107 @@ function safeEqual(a: string, b: string): boolean {
   return diff === 0;
 }
 
+// 生成并发安全 ID：时间戳 + 随机后缀，同毫秒的并发请求不会碰撞
+function genId(prefix: string): string {
+  return `${prefix}_${Date.now().toString(36)}${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
+}
+
+// ===== Workers AI 工具调用累积 =====
+// 流式 tool_calls 有两种可能形态：vLLM 式增量片段（每次只带 arguments 的一小段）
+// 与整段重发（每次携带完整 arguments）。判断规则：新片段若以已累积内容为前缀则视为
+// 整段重发直接替换，否则视为增量追加；无 index 但工具名变化时视为新的一次调用。
+interface AccumulatedToolCall {
+  id: string;
+  name: string;
+  arguments: string;
+}
+
+// 累积流式 tool_calls，返回每个增量对应的槽位序号（供 OpenAI 输出补 index 用）
+function accumulateToolCalls(store: AccumulatedToolCall[], items: any[]): (number | undefined)[] {
+  const slots: (number | undefined)[] = [];
+  for (const item of items) {
+    const fn = item?.function;
+    if (!fn) {
+      slots.push(undefined);
+      continue;
+    }
+    const name = typeof fn.name === "string" && fn.name ? fn.name : undefined;
+    const args = typeof fn.arguments === "string" ? fn.arguments : "";
+    let slot: number;
+    if (typeof item.index === "number") {
+      slot = item.index;
+    } else {
+      const last = store[store.length - 1];
+      // 无 index：工具名变化说明是新的调用开新槽位；名字相同或缺省则续写同一调用
+      slot = last && (!name || !last.name || last.name === name) ? store.length - 1 : store.length;
+    }
+    if (!store[slot]) store[slot] = { id: "", name: "", arguments: "" };
+    const cur = store[slot];
+    if (name) cur.name = name;
+    if (typeof item.id === "string" && item.id && !cur.id) cur.id = item.id;
+    cur.arguments = args.startsWith(cur.arguments) ? args : cur.arguments + args;
+    slots.push(slot);
+  }
+  return slots;
+}
+
+// 过滤出有效调用（有工具名的），供输出转换使用
+function validToolCalls(store: AccumulatedToolCall[]): AccumulatedToolCall[] {
+  return store.filter((t) => t.name);
+}
+
+// Anthropic tools（{name, description, input_schema}）→ Workers AI / OpenAI 格式
+function convertAnthropicTools(tools: any): unknown {
+  if (!Array.isArray(tools)) return undefined;
+  const converted = tools
+    .filter((t: any) => typeof t?.name === "string" && t.name)
+    .map((t: any) => ({
+      type: "function",
+      function: {
+        name: t.name,
+        description: t.description ?? "",
+        parameters: t.input_schema ?? { type: "object", properties: {} },
+      },
+    }));
+  return converted.length ? converted : undefined;
+}
+
+// Anthropic tool_choice → OpenAI 语义（Workers AI 后端 vLLM 兼容）：
+// auto→auto，any→required，tool→具名 function。不支持的值返回 undefined 交给模型默认。
+function convertAnthropicToolChoice(tc: any): unknown {
+  if (!tc || typeof tc !== "object") return undefined;
+  if (tc.type === "auto") return "auto";
+  if (tc.type === "any") return "required";
+  if (tc.type === "tool" && tc.name) return { type: "function", function: { name: tc.name } };
+  return undefined;
+}
+
+// 从一个 Workers AI SSE 数据块中抽取文本与工具调用增量。
+// 兼容三种形态：binding 常规输出（response/response_text 为字符串）、
+// vLLM 式把结构化输出放在 response 对象里、OpenAI REST 兼容形态（choices[0].delta）。
+// response 为对象时不能当文本透传（会被 JSON.stringify 成字符串发给客户端）。
+function extractChunk(parsed: any): { text: string; toolCalls?: any[] } {
+  let text = "";
+  let toolCalls: any[] | undefined;
+  if (typeof parsed.response === "string") text = parsed.response;
+  else if (typeof parsed.response_text === "string") text = parsed.response_text;
+  else if (parsed.response && typeof parsed.response === "object") {
+    if (typeof parsed.response.content === "string") text = parsed.response.content;
+    if (Array.isArray(parsed.response.tool_calls)) toolCalls = parsed.response.tool_calls;
+  }
+  if (Array.isArray(parsed.tool_calls)) toolCalls = parsed.tool_calls;
+  const delta = parsed.choices?.[0]?.delta;
+  if (delta) {
+    if (typeof delta.content === "string" && delta.content) text += delta.content;
+    if (Array.isArray(delta.tool_calls)) toolCalls = delta.tool_calls;
+  }
+  return { text, toolCalls };
+}
+
 async function parseSSEChunks(
   rawChunks: AsyncIterable<string | Uint8Array>,
-  onText: (text: string) => boolean | void
+  onText: (text: string) => boolean | void,
+  onToolCalls?: (toolCalls: any[]) => boolean | void
 ) {
   const decoder = new TextDecoder();
   let buffer = "";
@@ -52,10 +150,11 @@ async function parseSSEChunks(
       const data = trimmed.replace(/^data:\s*/, "");
       if (!data) continue;
       try {
-        const parsed = JSON.parse(data) as { response?: string; response_text?: string };
-        const text = parsed.response ?? parsed.response_text ?? "";
+        const { text, toolCalls } = extractChunk(JSON.parse(data));
         // onText 返回 false 表示停止消费（客户端已断开），提前结束上游迭代
         if (text && onText(text) === false) return;
+        // 工具调用增量（vLLM 式流式 tool_calls），交给上层按协议转换
+        if (onToolCalls && toolCalls?.length && onToolCalls(toolCalls) === false) return;
       } catch {
         // 忽略非 JSON 行
       }
@@ -71,9 +170,9 @@ async function parseSSEChunks(
       const data = trimmed.replace(/^data:\s*/, "");
       if (data) {
         try {
-          const parsed = JSON.parse(data) as { response?: string; response_text?: string };
-          const text = parsed.response ?? parsed.response_text ?? "";
+          const { text, toolCalls } = extractChunk(JSON.parse(data));
           if (text && onText(text) === false) return;
+          if (onToolCalls && toolCalls?.length && onToolCalls(toolCalls) === false) return;
         } catch {
           // 忽略非 JSON 行
         }
@@ -88,6 +187,7 @@ async function parseSSEChunks(
 //   heartbeat —— 心跳载荷（OpenAI 用注释行，Anthropic 用 ping 事件）
 //   onStart   —— 流开始前的事件（首块 / message_start）
 //   onText    —— 每收到一段文本（同时用于 token 计数）
+//   onToolCalls —— 每收到一段工具调用增量（同时用于累积）
 //   onDone    —— 正常收尾（finish 块 / message_stop）
 //   onError   —— 异常转协议内错误事件
 function streamAIAsSSE(
@@ -96,6 +196,7 @@ function streamAIAsSSE(
     heartbeat: (send: (data: string) => void) => void;
     onStart?: (send: (data: string) => void) => void;
     onText: (text: string, send: (data: string) => void) => void;
+    onToolCalls?: (toolCalls: any[], send: (data: string) => void) => void;
     onDone: (send: (data: string) => void) => void;
     onError: (err: any, send: (data: string) => void) => void;
   }
@@ -134,12 +235,21 @@ function streamAIAsSSE(
 
       try {
         hooks.onStart?.(send);
-        await parseSSEChunks(aiResponse, (text) => {
-          if (cancelled) return false; // 客户端已断开，停止消费剩余输出
-          lastActivity = Date.now();
-          armStall(); // 收到输出说明上游活着，重置挂死兜底计时
-          hooks.onText(text, send);
-        });
+        await parseSSEChunks(
+          aiResponse,
+          (text) => {
+            if (cancelled) return false; // 客户端已断开，停止消费剩余输出
+            lastActivity = Date.now();
+            armStall(); // 收到输出说明上游活着，重置挂死兜底计时
+            hooks.onText(text, send);
+          },
+          (toolCalls) => {
+            if (cancelled) return false;
+            lastActivity = Date.now();
+            armStall();
+            hooks.onToolCalls?.(toolCalls, send);
+          }
+        );
         if (!cancelled) hooks.onDone(send);
       } catch (e: any) {
         hooks.onError(e, send);
@@ -168,14 +278,15 @@ function streamAIAsSSE(
   });
 }
 
-// 非流式聚合：消费 Workers AI SSE 流，拼出完整文本。
+// 非流式聚合：消费 Workers AI SSE 流，拼出完整文本与累积后的工具调用。
 // 超时兜底：空闲超过 idleMs（自上次收到文本起算）才判挂起，长生成不会被误杀；
 // 触发时抛错并终止上游迭代器（Workers AI 按 CPU 时间计费）。
 async function collectFullText(
   aiResponse: AsyncIterable<string | Uint8Array>,
   idleMs = 60_000
-): Promise<string> {
+): Promise<{ text: string; toolCalls: AccumulatedToolCall[] }> {
   let fullText = "";
+  const toolCallStore: AccumulatedToolCall[] = [];
   let timer: ReturnType<typeof setTimeout> | undefined;
   let onIdle: () => void = () => {};
   const armIdleTimer = () => {
@@ -185,11 +296,18 @@ async function collectFullText(
   const timedOut = new Promise<never>((_, reject) => {
     onIdle = () => reject(new Error(`Workers AI stream idle for over ${idleMs}ms`));
   });
-  const consume = parseSSEChunks(aiResponse, (text) => {
-    fullText += text;
-    // 每收到一段文本重置计时：真正的"挂起"才超时，正常慢速生成不中断
-    armIdleTimer();
-  });
+  const consume = parseSSEChunks(
+    aiResponse,
+    (text) => {
+      fullText += text;
+      // 每收到一段文本重置计时：真正的"挂起"才超时，正常慢速生成不中断
+      armIdleTimer();
+    },
+    (toolCalls) => {
+      accumulateToolCalls(toolCallStore, toolCalls);
+      armIdleTimer();
+    }
+  );
   armIdleTimer();
   try {
     await Promise.race([consume, timedOut]);
@@ -199,31 +317,45 @@ async function collectFullText(
   } finally {
     clearTimeout(timer);
   }
-  return fullText;
+  return { text: fullText, toolCalls: validToolCalls(toolCallStore) };
 }
 
 // 构造 Workers AI 调用参数：采样参数有值才带，避免 undefined 覆盖默认行为。
-// tools 仅 Anthropic 分支透传（OpenAI 分支的 tools 结构不同，暂不支持）；
+// tools / tool_choice 由调用方按协议转换后传入（OpenAI 分支直接透传，
+// Anthropic 分支经 convertAnthropicTools / convertAnthropicToolChoice 转换）；
 // 不支持工具调用的模型会自然报错，比静默丢弃好——客户端至少能看到失败原因。
 // OpenAI / Anthropic 两个转换分支共用。
 function buildAIOptions(
   body: any,
   messages: { role: string; content: string }[],
-  extra?: { tools?: unknown }
+  extra?: { tools?: unknown; tool_choice?: unknown }
 ) {
   const options: {
     messages: typeof messages;
     stream: boolean;
     max_tokens?: number;
     temperature?: number;
+    top_p?: number;
+    stop?: string[];
     tools?: unknown;
+    tool_choice?: unknown;
   } = {
     messages,
     stream: true, // 始终流式接收 Workers AI，再按客户端需求转换
   };
   if (typeof body.max_tokens === "number") options.max_tokens = body.max_tokens;
   if (typeof body.temperature === "number") options.temperature = body.temperature;
+  if (typeof body.top_p === "number") options.top_p = body.top_p;
+  // OpenAI 的 stop 是 string | string[]；Anthropic 的 stop_sequences 是 string[]，
+  // 统一收敛成非空 string[]（Workers AI / vLLM 只认数组形态）
+  const stop: unknown = body.stop ?? body.stop_sequences;
+  if (typeof stop === "string" && stop) options.stop = [stop];
+  else if (Array.isArray(stop)) {
+    const stops = stop.filter((s: any): s is string => typeof s === "string" && s.length > 0);
+    if (stops.length) options.stop = stops;
+  }
   if (extra?.tools !== undefined) options.tools = extra.tools;
+  if (extra?.tool_choice !== undefined) options.tool_choice = extra.tool_choice;
   return options;
 }
 
@@ -263,7 +395,14 @@ async function handleMessages(request: Request, env: Env): Promise<Response> {
     });
   }
 
-  const model: string = body.model ?? "";
+  const model = typeof body.model === "string" ? body.model : "";
+  // 透传前先校验 model：缺失或非字符串时直接 400，省一次注定失败的上游往返
+  if (!model) {
+    return errorResponse(400, {
+      type: "error",
+      error: { type: "invalid_request_error", message: "model is required" },
+    });
+  }
   if (model.startsWith("@cf/")) {
     return handleMessagesViaWorkersAI(env, body);
   }
@@ -306,6 +445,13 @@ async function proxyToAnthropic(
   });
 
   const resp = await fetch(proxyReq, { signal: request.signal });
+  if (!resp.ok && !resp.body) {
+    // 拿不到响应体时避免空 200 兜底（正常不会发生，防御性）
+    return errorResponse(502, {
+      type: "error",
+      error: { type: "api_error", message: `Anthropic upstream returned ${resp.status}` },
+    });
+  }
 
   // 透传响应：body（含 safeguard_results）原样转发，流式逐块不缓冲；
   // 保留 Claude Code 依赖的响应头（stall 检测 / 重试 / 用量展示）。
@@ -383,34 +529,45 @@ async function handleMessagesViaWorkersAI(env: Env, body: any): Promise<Response
     0
   );
 
-  const aiOptions = buildAIOptions(body, aiMessages, { tools: body.tools });
+  const aiOptions = buildAIOptions(
+    body,
+    aiMessages,
+    // tools/tool_choice 从 Anthropic 格式转成 Workers AI 兼容格式；无有效工具时传 undefined
+    {
+      tools: convertAnthropicTools(body.tools),
+      tool_choice: convertAnthropicToolChoice(body.tool_choice),
+    }
+  );
 
   // 始终流式接收 Workers AI，再按客户端需求转换
   // @ts-ignore
   const aiResponse = await env.AI.run(model, aiOptions);
 
-  const messageId = `msg_${Date.now().toString(36)}`;
+  const messageId = genId("msg");
 
   if (stream) {
     let outputTokens = 0;
+    // 工具调用按流式增量累积，收尾时整段转成 Anthropic tool_use block
+    const toolCallStore: AccumulatedToolCall[] = [];
+    const sse = (send: (data: string) => void, event: string, data2: any) =>
+      send(`event: ${event}\ndata: ${JSON.stringify(data2)}\n\n`);
     return streamAIAsSSE(aiResponse as unknown as AsyncIterable<string | Uint8Array>, {
       heartbeat: (send) => send(`event: ping\ndata: {"type":"ping"}\n\n`),
       onStart: (send) => {
-        const sse = (event: string, data: any) => send(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
-        sse("message_start", {
+        sse(send, "message_start", {
           type: "message_start",
           message: {
             id: messageId,
             type: "message",
             role: "assistant",
-            content: [],
             model,
+            content: [],
             stop_reason: null,
             stop_sequence: null,
             usage: { input_tokens: promptTokens, output_tokens: 0 },
           },
         });
-        sse("content_block_start", {
+        sse(send, "content_block_start", {
           type: "content_block_start",
           index: 0,
           content_block: { type: "text", text: "" },
@@ -418,21 +575,42 @@ async function handleMessagesViaWorkersAI(env: Env, body: any): Promise<Response
       },
       onText: (text, send) => {
         outputTokens += estimateTokens(text);
-        send(`event: content_block_delta\ndata: ${JSON.stringify({
+        sse(send, "content_block_delta", {
           type: "content_block_delta",
           index: 0,
           delta: { type: "text_delta", text },
-        })}\n\n`);
+        });
+      },
+      onToolCalls: (toolCalls) => {
+        // 静默累积：文本块已开始，工具调用作为后续 content block 在 onDone 中补发
+        outputTokens += estimateTokens(JSON.stringify(toolCalls));
+        accumulateToolCalls(toolCallStore, toolCalls);
       },
       onDone: (send) => {
-        const sse = (event: string, data: any) => send(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
-        sse("content_block_stop", { type: "content_block_stop", index: 0 });
-        sse("message_delta", {
+        const tools = validToolCalls(toolCallStore);
+        sse(send, "content_block_stop", { type: "content_block_stop", index: 0 });
+        if (tools.length) {
+          // 有工具调用时，stop_reason 按协议应为 tool_use
+          tools.forEach((t, i) => {
+            sse(send, "content_block_start", {
+              type: "content_block_start",
+              index: 1 + i,
+              content_block: { type: "tool_use", id: t.id || genId("toolu"), name: t.name, input: {} },
+            });
+            sse(send, "content_block_delta", {
+              type: "content_block_delta",
+              index: 1 + i,
+              delta: { type: "input_json_delta", partial_json: t.arguments },
+            });
+            sse(send, "content_block_stop", { type: "content_block_stop", index: 1 + i });
+          });
+        }
+        sse(send, "message_delta", {
           type: "message_delta",
-          delta: { stop_reason: "end_turn", stop_sequence: null },
+          delta: { stop_reason: tools.length ? "tool_use" : "end_turn", stop_sequence: null },
           usage: { output_tokens: outputTokens },
         });
-        sse("message_stop", { type: "message_stop" });
+        sse(send, "message_stop", { type: "message_stop" });
       },
       onError: (e, send) => {
         send(`event: error\ndata: ${JSON.stringify({
@@ -442,16 +620,32 @@ async function handleMessagesViaWorkersAI(env: Env, body: any): Promise<Response
       },
     });
   } else {
-    const fullText = await collectFullText(aiResponse as unknown as AsyncIterable<string | Uint8Array>);
-    const outputTokens = estimateTokens(fullText);
+    const { text: fullText, toolCalls: tools } = await collectFullText(
+      aiResponse as unknown as AsyncIterable<string | Uint8Array>
+    );
+    const outputTokens = estimateTokens(fullText) + estimateTokens(JSON.stringify(tools));
+
+    // 文本在前，工具调用 block 在后；有工具调用时 stop_reason = "tool_use"。
+    // 空文本且无工具调用时也保留空 text block——Anthropic 协议要求 content 至少一个块
+    const content: any[] = [];
+    if (fullText || !tools.length) content.push({ type: "text", text: fullText });
+    for (const t of tools) {
+      let input: unknown = {};
+      try {
+        input = t.arguments ? JSON.parse(t.arguments) : {};
+      } catch {
+        input = { _raw_arguments: t.arguments };
+      }
+      content.push({ type: "tool_use", id: t.id || genId("toolu"), name: t.name, input });
+    }
 
     const responseData = {
       id: messageId,
       type: "message",
       role: "assistant",
-      content: [{ type: "text", text: fullText }],
       model,
-      stop_reason: "end_turn",
+      content,
+      stop_reason: tools.length ? "tool_use" : "end_turn",
       stop_sequence: null,
       usage: { input_tokens: promptTokens, output_tokens: outputTokens },
     };
@@ -608,14 +802,19 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
           }
         }
 
-        // 透传采样参数（buildAIOptions 内部有值才带）
+        // 透传采样参数与 tools（buildAIOptions 内部有值才带）；
+        // OpenAI tools 格式正是 Workers AI / vLLM 期望的格式，直接透传
         const aiOptions = buildAIOptions(body, messages.map((m: any) => ({
           role: m.role,
           content: typeof m.content === "string" ? m.content :
                    (Array.isArray(m.content)
                      ? m.content.filter((c: any) => c.type === "text").map((c: any) => c.text).join("\n")
                      : ""),
-        })));
+        })), {
+          tools: Array.isArray(body.tools) && body.tools.length ? body.tools : undefined,
+          // OpenAI 的 tool_choice 语义与 Workers AI / vLLM 一致（auto / none / required / 具名），直接透传
+          tool_choice: body.tool_choice,
+        });
 
         // 执行 Workers AI 推理（始终开启流式接收，前端按需处理）
         // @ts-ignore
@@ -624,7 +823,7 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
         if (stream) {
           // ===== 流式响应分支 =====
           // 同一次 completion 的所有 chunk 共享同一个 id（OpenAI 规范）
-          const completionId = `chatcmpl-${Date.now().toString(36)}`;
+          const completionId = genId("chatcmpl");
           const created = Math.floor(Date.now() / 1000);
 
           // OpenAI chunk 构造：统一 id/created/model，只有 delta 与 finish_reason 变化
@@ -641,6 +840,8 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
             })}\n\n`;
 
           let completionTokens = 0;
+          // 工具调用按流式增量累积，收尾时整段以 finish_reason:"tool_calls" 输出
+          const toolCallStore: AccumulatedToolCall[] = [];
 
           return streamAIAsSSE(aiResponse as unknown as AsyncIterable<string | Uint8Array>, {
             // OpenAI 心跳用 SSE 注释行，客户端自动忽略
@@ -650,13 +851,30 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
               completionTokens += estimateTokens(text);
               send(chunk({ content: text }, null));
             },
+            onToolCalls: (toolCalls, send) => {
+              completionTokens += estimateTokens(JSON.stringify(toolCalls));
+              // 转成 OpenAI 增量格式直接下发，槽位序号兜底补上（客户端 SDK 靠它累积多个调用）
+              const slots = accumulateToolCalls(toolCallStore, toolCalls);
+              send(chunk({
+                tool_calls: toolCalls.map((tc: any, i: number) => ({
+                  index: slots[i] ?? i,
+                  id: tc.id,
+                  type: "function",
+                  function: {
+                    name: tc.function?.name,
+                    arguments: tc.function?.arguments,
+                  },
+                })),
+              }, null));
+            },
             onDone: (send) => {
-              // 无论是否请求 usage，都先发一个明确的 stop 收尾块
-              send(chunk({}, "stop"));
+              const tools = validToolCalls(toolCallStore);
+              // 无论是否请求 usage，都先发一个明确的收尾块（工具调用则以 tool_calls 结束）
+              send(chunk({}, tools.length ? "tool_calls" : "stop"));
               // 根据客户端是否请求 include_usage，发送 usage 收尾块
               if (includeUsage) {
                 send(
-                  chunk({}, "stop", {
+                  chunk({}, tools.length ? "tool_calls" : "stop", {
                     prompt_tokens: promptTokens,
                     completion_tokens: completionTokens,
                     total_tokens: promptTokens + completionTokens,
@@ -672,12 +890,14 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
           });
         } else {
           // ===== 非流式响应分支 =====
-          const fullText = await collectFullText(aiResponse as unknown as AsyncIterable<string | Uint8Array>);
+          const { text: fullText, toolCalls: tools } = await collectFullText(
+            aiResponse as unknown as AsyncIterable<string | Uint8Array>
+          );
 
-          const completionTokens = estimateTokens(fullText);
+          const completionTokens = estimateTokens(fullText) + estimateTokens(JSON.stringify(tools));
 
           const responseData = {
-            id: `chatcmpl-${Date.now()}`,
+            id: genId("chatcmpl"),
             object: "chat.completion",
             created: Math.floor(Date.now() / 1000),
             model,
@@ -691,9 +911,20 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
                 index: 0,
                 message: {
                   role: "assistant",
-                  content: fullText,
-                },
-                finish_reason: "stop",
+                  content: fullText || null,
+                  // 有工具调用时按规范补 tool_calls 数组，content 允许为 null
+                  ...(tools.length
+                    ? {
+                        tool_calls: tools.map((t, i) => ({
+                          id: t.id || genId("call"),
+                          type: "function",
+                          index: i,
+                          function: { name: t.name, arguments: t.arguments || "{}" },
+                        })),
+                      }
+                    : {}),
+                  },
+                finish_reason: tools.length ? "tool_calls" : "stop",
               },
             ],
           };
@@ -736,6 +967,14 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
     }
 
     // 健康检查已在 handleRequest 开头（鉴权之前）处理
+    // Anthropic 路径的错误用 Anthropic 格式（如 /v1/messages 的 GET 探测），
+    // 其余路径沿用 OpenAI 格式
+    if (url.pathname.startsWith("/v1/messages")) {
+      return errorResponse(404, {
+        type: "error",
+        error: { type: "not_found_error", message: `Not Found: ${url.pathname}` },
+      });
+    }
     return errorResponse(404, {
       error: { message: `Not Found: ${url.pathname}` },
     });
