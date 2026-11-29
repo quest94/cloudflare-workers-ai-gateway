@@ -315,14 +315,18 @@ function streamAIAsSSE(
         if (!cancelled) controller.enqueue(enc.encode(data));
       };
       let lastActivity = Date.now();
+      let lastHeartbeat = Date.now();
       // 心跳与挂死兜底合并到同一个 1s tick：静默超过 HEARTBEAT_MS 补发心跳，
       // 超过 STALL_TIMEOUT_MS 发协议内 error 并终止。相比「每次 chunk 重建 stall timer」
       // 少一个变量、免高频 chunk 下的 clearTimeout/setTimeout，1s 采样抖动对 300s 阈值可忽略。
+      // lastHeartbeat 单独记录上次心跳时刻：否则静默超过 15s 后每秒都会进心跳分支，
+      // 形成心跳洪泛，Anthropic 的 ping 会持续喂活客户端 stall 检测，掩盖真实挂起。
       let tick: ReturnType<typeof setInterval> | undefined;
       const stopTick = () => clearInterval(tick);
       tick = setInterval(() => {
         if (cancelled) return;
-        const idle = Date.now() - lastActivity;
+        const now = Date.now();
+        const idle = now - lastActivity;
         if (idle >= STALL_TIMEOUT_MS) {
           hooks.onError(new Error(`Workers AI stream stalled for over ${STALL_TIMEOUT_MS}ms`), send);
           // 置位 cancelled：阻止后续 onDone / onText 再写入已关闭的流
@@ -331,7 +335,8 @@ function streamAIAsSSE(
           safeReturn(aiResponse);
           // close 抛 TypeError 说明流已被客户端取消，静默吞掉
           try { controller.close(); } catch { /* 流已被客户端取消 */ }
-        } else if (idle >= HEARTBEAT_MS) {
+        } else if (idle >= HEARTBEAT_MS && now - lastHeartbeat >= HEARTBEAT_MS) {
+          lastHeartbeat = now;
           hooks.heartbeat(send);
         }
       }, 1_000);
@@ -517,6 +522,13 @@ async function handleMessages(request: Request, env: Env): Promise<Response> {
     });
   }
   if (model.startsWith("@cf/")) {
+    // 转换分支需要遍历 body.messages；非数组会在 for...of 抛 TypeError → 500，应 400
+    if (!Array.isArray(body.messages)) {
+      return errorResponse(400, {
+        type: "error",
+        error: { type: "invalid_request_error", message: "messages must be an array" },
+      });
+    }
     return handleMessagesViaWorkersAI(env, body);
   }
   return proxyToAnthropic(request, env, bodyText);
@@ -938,128 +950,128 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
         tool_choice: body.tool_choice,
       });
 
-        // 执行 Workers AI 推理（始终开启流式接收，前端按需处理）
-        // @ts-ignore
-        const aiResponse = await env.AI.run(model, aiOptions);
+      // 执行 Workers AI 推理（始终开启流式接收，前端按需处理）
+      // @ts-ignore
+      const aiResponse = await env.AI.run(model, aiOptions);
 
-        if (stream) {
-          // ===== 流式响应分支 =====
-          // 同一次 completion 的所有 chunk 共享同一个 id（OpenAI 规范）
-          const completionId = genId("chatcmpl");
-          const created = Math.floor(Date.now() / 1000);
+      if (stream) {
+        // ===== 流式响应分支 =====
+        // 同一次 completion 的所有 chunk 共享同一个 id（OpenAI 规范）
+        const completionId = genId("chatcmpl");
+        const created = Math.floor(Date.now() / 1000);
 
-          // OpenAI chunk 构造：统一 id/created/model，只有 delta 与 finish_reason 变化
-          const chunk = (delta: Record<string, unknown>, finishReason: string | null, usage?: any) =>
-            `data: ${JSON.stringify({
-              id: completionId,
-              object: "chat.completion.chunk",
-              created,
-              model,
-              choices: usage
-                ? []
-                : [{ index: 0, delta, finish_reason: finishReason }],
-              ...(usage ? { usage } : {}),
-            })}\n\n`;
-
-          let completionTokens = 0;
-          // 工具调用按流式增量累积，收尾时整段以 finish_reason:"tool_calls" 输出
-          const toolCallStore: AccumulatedToolCall[] = [];
-
-          return streamAIAsSSE(aiResponse as unknown as AsyncIterable<string | Uint8Array>, {
-            // OpenAI 心跳用 SSE 注释行，客户端自动忽略
-            heartbeat: (send) => send(`: heartbeat\n\n`),
-            onStart: (send) => send(chunk({ role: "assistant", content: "" }, null)),
-            onText: (text, send) => {
-              completionTokens += estimateTokens(text);
-              send(chunk({ content: text }, null));
-            },
-            onToolCalls: (toolCalls, send) => {
-              // 转成 OpenAI 增量格式直接下发，槽位序号兜底补上（客户端 SDK 靠它累积多个调用）
-              const slots = accumulateToolCalls(toolCallStore, toolCalls);
-              send(chunk({
-                tool_calls: toolCalls.map((tc: any, i: number) => {
-                  const slot = slots[i] ?? i;
-                  return {
-                    index: slot,
-                    // vLLM 形态的增量可能不带 id，从累积槽位取回补的稳定 id，
-                    // 客户端 SDK 靠 id 归并同一调用的多个增量，undefined 会导致归并错误/丢失
-                    id: toolCallStore[slot]?.id ?? tc.id ?? genId("call"),
-                    type: "function",
-                    function: { name: tc.function?.name, arguments: tc.function?.arguments },
-                  };
-                }),
-              }, null));
-            },
-            onDone: (send) => {
-              const tools = validToolCalls(toolCallStore);
-              // 工具调用 token 只按最终累积结果计一次，增量重发形态下逐段累加会重复计数
-              completionTokens += estimateToolTokens(tools);
-              // 无论是否请求 usage，都先发一个明确的收尾块（工具调用则以 tool_calls 结束）
-              send(chunk({}, tools.length ? "tool_calls" : "stop"));
-              // 根据客户端是否请求 include_usage，发送 usage 收尾块
-              if (includeUsage) {
-                send(
-                  chunk({}, tools.length ? "tool_calls" : "stop", {
-                    prompt_tokens: promptTokens,
-                    completion_tokens: completionTokens,
-                    total_tokens: promptTokens + completionTokens,
-                  })
-                );
-              }
-              // 发送结束标记
-              send(`data: [DONE]\n\n`);
-            },
-            onError: (e, send) => {
-              send(`data: ${JSON.stringify({ error: String(e?.message ?? e) })}\n\n`);
-            },
-          });
-        } else {
-          // ===== 非流式响应分支 =====
-          const { text: fullText, toolCalls: tools } = await collectFullText(
-            aiResponse as unknown as AsyncIterable<string | Uint8Array>
-          );
-
-          const completionTokens = estimateTokens(fullText) + estimateToolTokens(tools);
-
-          const responseData = {
-            id: genId("chatcmpl"),
-            object: "chat.completion",
-            created: Math.floor(Date.now() / 1000),
+        // OpenAI chunk 构造：统一 id/created/model，只有 delta 与 finish_reason 变化
+        const chunk = (delta: Record<string, unknown>, finishReason: string | null, usage?: any) =>
+          `data: ${JSON.stringify({
+            id: completionId,
+            object: "chat.completion.chunk",
+            created,
             model,
-            usage: {
-              prompt_tokens: promptTokens,
-              completion_tokens: completionTokens,
-              total_tokens: promptTokens + completionTokens,
-            },
-            choices: [
-              {
-                index: 0,
-                message: {
-                  role: "assistant",
-                  content: fullText || null,
-                  // 有工具调用时按规范补 tool_calls 数组，content 允许为 null
-                  ...(tools.length
-                    ? {
-                        tool_calls: tools.map((t, i) => ({
-                          id: t.id || genId("call"),
-                          type: "function",
-                          index: i,
-                          function: { name: t.name, arguments: t.arguments || "{}" },
-                        })),
-                      }
-                    : {}),
-                  },
-                finish_reason: tools.length ? "tool_calls" : "stop",
-              },
-            ],
-          };
+            choices: usage
+              ? []
+              : [{ index: 0, delta, finish_reason: finishReason }],
+            ...(usage ? { usage } : {}),
+          })}\n\n`;
 
-          return new Response(JSON.stringify(responseData), {
-            headers: {
-              "Content-Type": "application/json; charset=utf-8",
+        let completionTokens = 0;
+        // 工具调用按流式增量累积，收尾时整段以 finish_reason:"tool_calls" 输出
+        const toolCallStore: AccumulatedToolCall[] = [];
+
+        return streamAIAsSSE(aiResponse as unknown as AsyncIterable<string | Uint8Array>, {
+          // OpenAI 心跳用 SSE 注释行，客户端自动忽略
+          heartbeat: (send) => send(`: heartbeat\n\n`),
+          onStart: (send) => send(chunk({ role: "assistant", content: "" }, null)),
+          onText: (text, send) => {
+            completionTokens += estimateTokens(text);
+            send(chunk({ content: text }, null));
+          },
+          onToolCalls: (toolCalls, send) => {
+            // 转成 OpenAI 增量格式直接下发，槽位序号兜底补上（客户端 SDK 靠它累积多个调用）
+            const slots = accumulateToolCalls(toolCallStore, toolCalls);
+            send(chunk({
+              tool_calls: toolCalls.map((tc: any, i: number) => {
+                const slot = slots[i] ?? i;
+                return {
+                  index: slot,
+                  // vLLM 形态的增量可能不带 id，从累积槽位取回补的稳定 id，
+                  // 客户端 SDK 靠 id 归并同一调用的多个增量，undefined 会导致归并错误/丢失
+                  id: toolCallStore[slot]?.id ?? tc.id ?? genId("call"),
+                  type: "function",
+                  function: { name: tc.function?.name, arguments: tc.function?.arguments },
+                };
+              }),
+            }, null));
+          },
+          onDone: (send) => {
+            const tools = validToolCalls(toolCallStore);
+            // 工具调用 token 只按最终累积结果计一次，增量重发形态下逐段累加会重复计数
+            completionTokens += estimateToolTokens(tools);
+            // 无论是否请求 usage，都先发一个明确的收尾块（工具调用则以 tool_calls 结束）
+            send(chunk({}, tools.length ? "tool_calls" : "stop"));
+            // 根据客户端是否请求 include_usage，发送 usage 收尾块
+            if (includeUsage) {
+              send(
+                chunk({}, tools.length ? "tool_calls" : "stop", {
+                  prompt_tokens: promptTokens,
+                  completion_tokens: completionTokens,
+                  total_tokens: promptTokens + completionTokens,
+                })
+              );
+            }
+            // 发送结束标记
+            send(`data: [DONE]\n\n`);
+          },
+          onError: (e, send) => {
+            send(`data: ${JSON.stringify({ error: String(e?.message ?? e) })}\n\n`);
+          },
+        });
+      } else {
+        // ===== 非流式响应分支 =====
+        const { text: fullText, toolCalls: tools } = await collectFullText(
+          aiResponse as unknown as AsyncIterable<string | Uint8Array>
+        );
+
+        const completionTokens = estimateTokens(fullText) + estimateToolTokens(tools);
+
+        const responseData = {
+          id: genId("chatcmpl"),
+          object: "chat.completion",
+          created: Math.floor(Date.now() / 1000),
+          model,
+          usage: {
+            prompt_tokens: promptTokens,
+            completion_tokens: completionTokens,
+            total_tokens: promptTokens + completionTokens,
+          },
+          choices: [
+            {
+              index: 0,
+              message: {
+                role: "assistant",
+                content: fullText || null,
+                // 有工具调用时按规范补 tool_calls 数组，content 允许为 null
+                ...(tools.length
+                  ? {
+                      tool_calls: tools.map((t, i) => ({
+                        id: t.id || genId("call"),
+                        type: "function",
+                        index: i,
+                        function: { name: t.name, arguments: t.arguments || "{}" },
+                      })),
+                    }
+                  : {}),
+                },
+              finish_reason: tools.length ? "tool_calls" : "stop",
             },
-          });
-        }
+          ],
+        };
+
+        return new Response(JSON.stringify(responseData), {
+          headers: {
+            "Content-Type": "application/json; charset=utf-8",
+          },
+        });
+      }
 
       } catch (e: any) {
         // 模型不存在 → 404（客户端报错更友好），其余兜底 500
