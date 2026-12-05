@@ -15,6 +15,32 @@ describe("convertOpenAIMessages", () => {
       { role: "user", content: "hi" },
     ]);
   });
+
+  it("system 消息无论位置均收敛到数组开头", () => {
+    const out = convertOpenAIMessages([
+      { role: "user", content: "hi" },
+      { role: "system", content: "sys" },
+      { role: "user", content: "again" },
+    ]);
+    expect(out).toEqual([
+      { role: "system", content: "sys" },
+      { role: "user", content: "hi" },
+      { role: "user", content: "again" },
+    ]);
+  });
+
+  it("多条 system 合并为单条置顶，空 system 被丢弃", () => {
+    const out = convertOpenAIMessages([
+      { role: "user", content: "hi" },
+      { role: "system", content: "a" },
+      { role: "system", content: "" },
+      { role: "system", content: "b" },
+    ]);
+    expect(out).toEqual([
+      { role: "system", content: "a\n\nb" },
+      { role: "user", content: "hi" },
+    ]);
+  });
 });
 
 describe("convertAnthropicMessages", () => {

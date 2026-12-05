@@ -5,10 +5,16 @@ import { estimateTokens, extractText } from "./utils";
 // assistant 的工具调用历史在 message.tool_calls 字段（此时 content 为 null），
 // 不补进文本会导致多轮工具调用上下文断裂——模型看不到自己上一轮调用了什么。
 export function convertOpenAIMessages(messages: any[]): { role: string; content: string }[] {
-  // 元素可能为 null/原始值/嵌套数组/缺 role（或空 role），过滤掉避免访问属性
-  // 抛 TypeError → 500 或生成 role:undefined / role:"" 的脏消息；flatMap 单趟合并过滤与映射
-  return messages.flatMap((m: any) => {
-    if (!(m && typeof m === "object" && !Array.isArray(m) && typeof m.role === "string" && m.role)) return [];
+  // system 消息统一提取、合并到数组开头：Workers AI 后端（vLLM）要求 system 是第一条
+  // 且通常仅一条，客户端把 system 放在 user 之后或多条 system 时会报
+  // "System message must be at the beginning"，这里无论输入顺序如何都收敛成单条置顶。
+  const systemParts: string[] = [];
+  const rest: { role: string; content: string }[] = [];
+
+  for (const m of messages) {
+    // 元素可能为 null/原始值/嵌套数组/缺 role（或空 role），过滤掉避免访问属性
+    // 抛 TypeError → 500 或生成 role:undefined / role:"" 的脏消息
+    if (!(m && typeof m === "object" && !Array.isArray(m) && typeof m.role === "string" && m.role)) continue;
     let content = extractText(m.content);
     if (Array.isArray(m.tool_calls) && m.tool_calls.length) {
       const calls = m.tool_calls
@@ -16,8 +22,17 @@ export function convertOpenAIMessages(messages: any[]): { role: string; content:
         .join("\n");
       content = content ? `${content}\n${calls}` : calls;
     }
-    return [{ role: m.role, content }];
-  });
+    if (m.role === "system") {
+      // 空 system 无意义，跳过；多条 system 用空行连接，贴近 OpenAI 自身合并语义
+      if (content) systemParts.push(content);
+      continue;
+    }
+    rest.push({ role: m.role, content });
+  }
+
+  return systemParts.length
+    ? [{ role: "system", content: systemParts.join("\n\n") }, ...rest]
+    : rest;
 }
 
 // Anthropic 分支：把 Anthropic Messages 请求转成 Workers AI 的 {role, content} 形态。
