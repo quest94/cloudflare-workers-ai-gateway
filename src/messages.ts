@@ -41,12 +41,15 @@ export function convertOpenAIMessages(messages: any[]): { role: string; content:
 export function convertAnthropicMessages(body: any): { role: string; content: string }[] {
   const aiMessages: { role: string; content: string }[] = [];
 
-  // Anthropic system 可能是 string 或 [{type:"text",text}]
+  // system 可能来自顶层 body.system（string 或 content blocks），
+  // 也可能被客户端以 role:"system" 混进 body.messages——两处都收敛到数组最前，
+  // 否则 Workers AI 后端（vLLM）会报 "System message must be at the beginning"。
+  const systemParts: string[] = [];
   if (body.system) {
     // system 复用 extractText：string 直返，数组只抽 type=text 且 text 为字符串的片段，
     // 非字符串 text 整项丢弃，与 OpenAI 分支的 content 抽取语义一致
     const sysText = extractText(body.system);
-    if (sysText) aiMessages.push({ role: "system", content: sysText });
+    if (sysText) systemParts.push(sysText);
   }
 
   // Anthropic content 可能是 string 或 [{type:"text"},{type:"tool_use"},{type:"tool_result"}]
@@ -80,7 +83,16 @@ export function convertAnthropicMessages(body: any): { role: string; content: st
     } else {
       content = "";
     }
+    // role:"system" 混在 messages 里时同样提到最前，不按原始位置透传
+    if (m.role === "system") {
+      if (content) systemParts.push(content);
+      continue;
+    }
     aiMessages.push({ role: m.role, content });
+  }
+
+  if (systemParts.length) {
+    aiMessages.unshift({ role: "system", content: systemParts.join("\n\n") });
   }
 
   return aiMessages;

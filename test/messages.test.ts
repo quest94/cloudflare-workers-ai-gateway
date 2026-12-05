@@ -64,6 +64,32 @@ describe("convertAnthropicMessages", () => {
       { role: "user", content: "a\nTool error: boom" },
     ]);
   });
+
+  it("body.system 为 string 时提取为置顶 system", () => {
+    const out = convertAnthropicMessages({
+      system: "you are helpful",
+      messages: [{ role: "user", content: "hi" }],
+    });
+    expect(out).toEqual([
+      { role: "system", content: "you are helpful" },
+      { role: "user", content: "hi" },
+    ]);
+  });
+
+  it("role:system 混在 messages 里也收敛到数组开头", () => {
+    const out = convertAnthropicMessages({
+      messages: [
+        { role: "user", content: "hi" },
+        { role: "system", content: "sys" },
+        { role: "user", content: "again" },
+      ],
+    });
+    expect(out).toEqual([
+      { role: "system", content: "sys" },
+      { role: "user", content: "hi" },
+      { role: "user", content: "again" },
+    ]);
+  });
 });
 
 describe("estimatePromptTokens", () => {
