@@ -25,15 +25,21 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 | `messages.ts` | `convertOpenAIMessages` / `convertAnthropicMessages` / `estimatePromptTokens` |
 | `openai.ts` | `handleChatCompletions`（`/v1/chat/completions`） |
 | `anthropic.ts` | `handleMessages` / `proxyToAnthropic` / `handleMessagesViaWorkersAI`（`/v1/messages`） |
+| `providers.json` | 多 Provider 配置（prefix / baseUrl / supported_formats）；`providers.ts` 导出 `findProvider` / `listPrefixes` |
+| `router.ts` | `splitModel`（`<prefix>/<model>` 切分）+ `routeToProvider`（前缀命中走透传/转换，`@cf` 与无前缀返回 null 交调用方走原分支） |
+| `proxy.ts` | `proxyToProvider` 通用上游转发（连接超时、响应头透传白名单按 anthropicStyle 参数化；凭证头格式由调用方按 provider 支持格式决定，key 值从客户端请求取） |
+| `convert.ts` | OpenAI ↔ Anthropic 请求体双向转换（system 抽取、tool_calls ↔ tool_use/tool_result、tools/tool_choice 互逆映射） |
+| `response.ts` | 上游 SSE → 前端 SSE 两条链路（`streamAnthropicAsOpenAIChunks` / `streamOpenAIAsAnthropicEvents`）+ 非流式聚合转换 |
 
-依赖方向自上而下：`index → openai/anthropic → ai/messages/stream → sse/utils/errors/constants/types`，无循环。
+依赖方向自上而下：`index → openai/anthropic → router → proxy/convert/response → providers → sse/utils/errors/constants/types`，无循环。
 
-## 两类接口
+## 两类接口与 Provider 分流
 
-网关同时提供 OpenAI 兼容与 Anthropic Messages 兼容两套接口：
+网关同时提供 OpenAI 兼容与 Anthropic Messages 兼容两套接口，并支持任意第三方 provider（模型 ID `<prefix>/<model>`，前缀路由到 `src/providers.json` 配置的 provider）：
 
-- **OpenAI 兼容**（`/v1/chat/completions`、`/v1/models`）：只走 Workers AI 转换。
-- **Anthropic Messages 兼容**（`/v1/messages`）：**按 `model` 自动分流**——`@cf/*` 开头走 Workers AI 转换（`handleMessagesViaWorkersAI`），其余（如 `claude-*`）透传到 `api.anthropic.com`（`proxyToAnthropic`）。透传分支原样转发请求 body 与 `anthropic-beta` 头，使 Claude Code auto mode 的 server-side classifier 检查可生效（见 [auto-mode-classifier-billing](https://code.claude.com/docs/en/auto-mode-classifier-billing)）。
+- **OpenAI 兼容**（`/v1/chat/completions`、`/v1/models`）：`@cf/*` 走 Workers AI 转换；带 provider 前缀走 `routeToProvider`（支持 `openai-chat` 则直转，否则转 Anthropic 格式后转发）。
+- **Anthropic Messages 兼容**（`/v1/messages`）：`@cf/*` 走 Workers AI 转换；provider 前缀按 `supported_formats` 直转或转换；裸 `claude-*` 透传到 `api.anthropic.com`（`proxyToAnthropic`）。透传分支原样转发请求 body 与 `anthropic-beta` 头，使 Claude Code auto mode 的 server-side classifier 检查可生效（见 [auto-mode-classifier-billing](https://code.claude.com/docs/en/auto-mode-classifier-billing)）。
+- 凭证策略：网关不持有上游 key，上转头格式按 provider 支持的格式写（`openai-chat` → `Authorization: Bearer`，`anthropic-messages` → `x-api-key`），key 值从客户端请求按入口格式取。前缀未配置 → 400 列出可用前缀。
 
 ## 常用命令
 
@@ -46,9 +52,15 @@ npm test                   # 运行测试（vitest run）
 npm run test:watch         # 测试监听模式
 ```
 
+### 本地启动：wrangler 不可用时用 scripts/dev.ts
+
+wrangler 4.x 的 `dev` 启动时强制建立 remote proxy session，必须先调 Cloudflare `/accounts` 认证——无 `CLOUDFLARE_API_TOKEN` 或 token 无效时直接起不来（哪怕 Worker 只有 AI binding、不需要云端代理）。
+
+绕过方式：`npx tsx scripts/dev.ts`，用 Node HTTP server 直接跑 `handleRequest`，不依赖 workerd / wrangler / Cloudflare 认证（Node 18+ 原生支持 Request/Response/fetch/ReadableStream；`AI` binding 在 provider 路由下不被调用，`@cf/*` 路由会抛错）。`.dev.vars` 的 `ACCESS_API_KEY` / `ANTHROPIC_API_KEY` 会自动读入。
+
 ## 测试基建
 
-- 测试框架用 **Vitest**（`npm test` 走 `vitest run`，`npm run test:watch` 走监听模式），配置在 `vitest.config.mts`，用例统一放 `test/` 目录，按被测模块拆分为 `utils.test.ts` / `stream.test.ts` / `ai.test.ts` / `messages.test.ts` / `sse.test.ts` / `integration.test.ts`。
+- 测试框架用 **Vitest**（`npm test` 走 `vitest run`，`npm run test:watch` 走监听模式），配置在 `vitest.config.mts`，用例统一放 `test/` 目录，按被测模块拆分为 `utils.test.ts` / `stream.test.ts` / `ai.test.ts` / `messages.test.ts` / `sse.test.ts` / `integration.test.ts` / `providers.test.ts` / `convert.test.ts` / `response.test.ts` / `providers-integration.test.ts`。
 - 用例在 Node 环境跑，不依赖 `workerd` runtime。被测代码是各模块导出的纯函数 / `handleRequest` / `handleMessages` 等——为此这些函数都加了 `export`。测试文件的 import 直接指向各模块，`index.ts` 只导出 `handleRequest` 与 `default`。
 - 模拟 Workers AI 的标准做法：构造一个 `Env`，其 `AI.run` 用 `vi.fn(async () => sse(...))` 返回一个逐行 `yield` 的 SSE 异步迭代器（见 `test/helpers.ts` 的 `makeEnv` / `sse` / `jsonRequest` 工具函数）。
 - 模拟 Anthropic 透传：用 `vi.stubGlobal("fetch", ...)` 拦截 `proxyToAnthropic` 里的上游 `fetch`，断言转发目标 URL、`x-api-key`、`anthropic-beta` 头与 body 原样透传。
@@ -72,8 +84,8 @@ npm run test:watch         # 测试监听模式
    - 之后按 `stream` 分成两支：流式重新封装为 OpenAI `chat.completion.chunk` SSE；非流式则聚合全文，返回单个 `chat.completion`。
    - `usage` 始终按启发式估算（中日韩字符约 1 token，其他字符 0.25 token），仅在流式请求带 `stream_options.include_usage` 时追加 usage 收尾块。
 5. **`POST /v1/messages`**（Anthropic Messages 兼容）：
-   - 解析请求 `model` 字段做分流：`@cf/*` → `handleMessagesViaWorkersAI`（将 Anthropic 格式转成 Workers AI 调用，输出转回 Anthropic SSE 格式），其余 → `proxyToAnthropic`（透传到 `api.anthropic.com`）。
-   - 透传分支：请求 body 原样转发（保留 `safeguards` 等字段），`anthropic-beta` 头原样转发（与 `safeguards` 成对，缺失则 auto mode classifier 失效）；响应 body 与关键响应头（`retry-after`、`x-should-retry`、`request-id`、`anthropic-ratelimit-unified-*`）原样回传；使用 `env.ANTHROPIC_API_KEY` 作为统一凭证。
+   - 解析请求 `model` 字段做分流：`@cf/*` → `handleMessagesViaWorkersAI`（将 Anthropic 格式转成 Workers AI 调用，输出转回 Anthropic SSE 格式）；带 provider 前缀 → `routeToProvider`（按 `supported_formats` 直转或转换）；裸 `claude-*` → `proxyToAnthropic`（透传到 `api.anthropic.com`）。
+   - 透传分支（`proxyToAnthropic`）：请求 body 原样转发（保留 `safeguards` 等字段），`anthropic-beta` 头原样转发（与 `safeguards` 成对，缺失则 auto mode classifier 失效）；响应 body 与关键响应头（`retry-after`、`x-should-retry`、`request-id`、`anthropic-ratelimit-unified-*`）原样回传；凭证取 `env.ANTHROPIC_API_KEY`，未配置时回退客户端请求的 `x-api-key`。
    - Workers AI 转换分支：将 Anthropic 的 `system`（string 或 content blocks）和 `content`（string / text / tool_use / tool_result）转成 Workers AI 的简单 messages 格式，输出再转回 Anthropic 流式事件序列（`message_start` → `content_block_start` → `content_block_delta` → `content_block_stop` → `message_delta` → `message_stop`），流式用 `ping` 事件做心跳。
 6. **`GET /health`** 与兜底 404。
 

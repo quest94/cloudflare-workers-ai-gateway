@@ -1,0 +1,31 @@
+{
+  "providers": [
+    {
+      "prefix": "openai",
+      "openaiBaseUrl": "https://api.openai.com",
+      "supported_formats": ["openai-chat"]
+    },
+    {
+      "prefix": "anthropic",
+      "anthropicBaseUrl": "https://api.anthropic.com",
+      "supported_formats": ["anthropic-messages"]
+    },
+    {
+      "prefix": "deepseek",
+      "openaiBaseUrl": "https://api.deepseek.com",
+      "anthropicBaseUrl": "https://api.deepseek.com",
+      "supported_formats": ["openai-chat", "anthropic-messages"]
+    },
+    {
+      "prefix": "fj-189",
+      "openaiBaseUrl": "https://api-ai.fj.189.cn:9443/ai",
+      "supported_formats": ["openai-chat"]
+    },
+    {
+      "prefix": "volcengine",
+      "openaiBaseUrl": "https://ark.cn-beijing.volces.com/api/coding/v3",
+      "anthropicBaseUrl": "https://ark.cn-beijing.volces.com/api/coding",
+      "supported_formats": ["openai-chat", "anthropic-messages"]
+    }
+  ]
+}

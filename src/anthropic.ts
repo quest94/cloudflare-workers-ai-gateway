@@ -1,10 +1,11 @@
 import { genId } from "./utils";
-import { CONNECT_TIMEOUT_MS } from "./constants";
 import { anthropicError } from "./errors";
 import { parseJsonBody } from "./body";
 import { buildAIOptions, convertAnthropicTools, convertAnthropicToolChoice, estimateOutputTokens } from "./ai";
 import { accumulateToolCalls, validToolCalls, collectFullText, streamAIAsSSE } from "./stream";
 import { convertAnthropicMessages, estimatePromptTokens } from "./messages";
+import { proxyToProvider } from "./proxy";
+import { routeToProvider } from "./router";
 import type { AccumulatedToolCall } from "./types";
 import type { Env } from "./env";
 
@@ -30,102 +31,34 @@ export async function handleMessages(request: Request, env: Env): Promise<Respon
     }
     return handleMessagesViaWorkersAI(env, body);
   }
+  // Provider 分流：命中 provider 前缀走透传/转换，未命中（裸 claude-*）走 Anthropic 直转
+  const routed = await routeToProvider(request, "anthropic-messages", body, anthropicError);
+  if (routed) return routed;
   return proxyToAnthropic(request, env, bodyText);
 }
 
 // 透传到 api.anthropic.com：请求原样转发，流式响应逐块透传，不缓冲、不改写。
+// 通用转发逻辑在 proxy.ts，本函数保留为薄封装（现有测试与语义入口）。
 export async function proxyToAnthropic(
   request: Request,
   env: Env,
   bodyText: string
 ): Promise<Response> {
-  if (!env.ANTHROPIC_API_KEY) {
+  const apiKey = env.ANTHROPIC_API_KEY ?? request.headers.get("x-api-key") ?? "";
+  if (!apiKey) {
     return anthropicError(503, "configuration_error", "ANTHROPIC_API_KEY not set");
   }
-
-  const url = new URL(request.url);
-  const targetUrl = `https://api.anthropic.com/v1/messages${url.search}`;
-
-  const headers = new Headers();
-  // 必须原样透传 anthropic-beta（与 body 中的 safeguards 字段成对，缺失则 classifier 失效）
-  const beta = request.headers.get("anthropic-beta");
-  if (beta) headers.set("anthropic-beta", beta);
-  headers.set("anthropic-version", request.headers.get("anthropic-version") ?? "2023-06-01");
-  // 网关统一凭证：覆盖客户端凭证（Anthropic 认 x-api-key 即可）
-  headers.set("x-api-key", env.ANTHROPIC_API_KEY);
-  headers.set("Content-Type", "application/json");
-  // Claude Platform on AWS 需要
-  const wsId = request.headers.get("anthropic-workspace-id");
-  if (wsId) headers.set("anthropic-workspace-id", wsId);
-
-  const proxyReq = new Request(targetUrl, {
-    method: "POST",
-    headers,
-    body: bodyText,
-  });
-
-  // 连接阶段超时：Anthropic 正常数秒内返回响应头，超时说明上游挂死，避免 Worker 无限等待。
-  // body 流式阶段不设整体超时——长生成/工具调用循环可能持续数分钟，上游自带 stall 检测，
-  // 这里只兜底「连不上」。客户端断开仍会中断上游（request.signal 驱动 controller.abort）。
-  const controller = new AbortController();
-  let connectTimedOut = false;
-  const onClientAbort = () => controller.abort();
-  if (request.signal.aborted) controller.abort();
-  else request.signal.addEventListener("abort", onClientAbort);
-  const connectTimeout = setTimeout(() => {
-    connectTimedOut = true;
-    controller.abort();
-  }, CONNECT_TIMEOUT_MS);
-
-  let resp: Response;
-  try {
-    resp = await fetch(proxyReq, { signal: controller.signal });
-  } catch (e) {
-    // 提前返回 / 抛错路径才移除监听；成功路径保留，见 finally 注释
-    request.signal.removeEventListener("abort", onClientAbort);
-    if (connectTimedOut) {
-      return anthropicError(504, "api_error", `Anthropic upstream connect timeout after ${CONNECT_TIMEOUT_MS}ms`);
-    }
-    throw e;
-  } finally {
-    clearTimeout(connectTimeout);
-    // 成功路径不移除 onClientAbort：fetch resolve 仅代表收到响应头，body 仍在流式传输，
-    // 客户端断开必须继续通过 controller.abort() 取消上游响应体。监听挂在 request.signal
-    // 上，Worker 每次请求独立 isolate，请求结束即整体销毁，不构成泄漏。
-  }
-
-  if (!resp.ok && !resp.body) {
-    // 拿不到响应体时避免空 200 兜底（正常不会发生，防御性）
-    return anthropicError(502, "api_error", `Anthropic upstream returned ${resp.status}`);
-  }
-
-  // 透传响应：body（含 safeguard_results）原样转发，流式逐块不缓冲；
-  // 保留 Claude Code 依赖的响应头（stall 检测 / 重试 / 用量展示）。
-  const responseHeaders = new Headers();
-  // request-id 供客户端排障查日志用，与重试/限流头一并透传
-  const forward = ["content-type", "retry-after", "x-should-retry", "request-id"];
-  for (const h of forward) {
-    const v = resp.headers.get(h);
-    if (v) responseHeaders.set(h, v);
-  }
-  // 兜底转发所有 anthropic-* 响应头（含 anthropic-ratelimit-unified-*）
-  for (const [k, v] of resp.headers.entries()) {
-    if (k.startsWith("anthropic-") && !responseHeaders.has(k)) {
-      responseHeaders.set(k, v);
-    }
-  }
-  // 让浏览器 JS 能读到这些排障 / 限流头，否则 CORS 下对 JS 不可见。
-  // Expose-Headers 不支持前缀通配符，anthropic-ratelimit-unified-* 必须显式列出
-  // （Access-Control-Allow-Origin 由入口 fetch 统一补，此处不重复设置）
-  responseHeaders.set("Access-Control-Expose-Headers",
-    "request-id, retry-after, x-should-retry, " +
-    "anthropic-ratelimit-unified-requests-limit, anthropic-ratelimit-unified-requests-remaining, " +
-    "anthropic-ratelimit-unified-requests-reset, anthropic-ratelimit-unified-tokens-limit, " +
-    "anthropic-ratelimit-unified-tokens-remaining, anthropic-ratelimit-unified-tokens-reset");
-
-  return new Response(resp.body, {
-    status: resp.status,
-    headers: responseHeaders,
+  const url = `https://api.anthropic.com/v1/messages${new URL(request.url).search}`;
+  // 仅 anthropicBaseUrl 生效（authHeader=anthropic），openaiBaseUrl 留空避免误导
+  return proxyToProvider(request, {
+    prefix: "anthropic",
+    anthropicBaseUrl: url,
+    supported_formats: ["anthropic-messages"],
+  }, bodyText, {
+    apiKey,
+    authHeader: "anthropic",
+    url,
+    anthropicStyle: true,
   });
 }
 

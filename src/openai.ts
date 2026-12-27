@@ -3,8 +3,9 @@ import { openaiError } from "./errors";
 import { parseJsonBody } from "./body";
 import { buildAIOptions, estimateOutputTokens } from "./ai";
 import { accumulateToolCalls, validToolCalls, collectFullText, streamAIAsSSE } from "./stream";
-import type { AccumulatedToolCall } from "./types";
 import { convertOpenAIMessages, estimatePromptTokens } from "./messages";
+import { routeToProvider } from "./router";
+import type { AccumulatedToolCall } from "./types";
 import type { Env } from "./env";
 
 // OpenAI 兼容接口 /v1/chat/completions：校验参数、转成 Workers AI 调用，
@@ -20,6 +21,10 @@ export async function handleChatCompletions(request: Request, env: Env): Promise
     if (typeof model !== "string" || !model || !messages || !Array.isArray(messages)) {
       return openaiError(400, "invalid_request_error", "model and messages are required, messages must be an array");
     }
+
+    // Provider 分流：命中 provider 前缀走透传/转换，未命中（@cf/* 等）走 Workers AI
+    const routed = await routeToProvider(request, "openai-chat", body, openaiError);
+    if (routed) return routed;
 
     // 检查是否需要返回 usage
     const includeUsage = stream_options?.include_usage === true;
