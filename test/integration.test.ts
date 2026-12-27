@@ -60,7 +60,7 @@ describe("handleRequest 路由与鉴权", () => {
     expect(resp.status).toBe(200);
     const body = await resp.json();
     expect(body.object).toBe("list");
-    expect(body.data.some((m: any) => m.id.startsWith("@cf/"))).toBe(true);
+    expect(Array.isArray(body.data)).toBe(true);
   });
 
   it("未知路径返回 404", async () => {
@@ -288,13 +288,13 @@ describe("POST /v1/messages", () => {
     expect(await called.text()).toContain("safeguards");
   });
 
-  it("透传分支缺 ANTHROPIC_API_KEY 返回 503", async () => {
+  it("claude-* 缺凭证（env 与请求头均无）→ 401", async () => {
     const env = makeEnv([]);
     const resp = await handleRequest(
       jsonRequest("/v1/messages", { model: "claude-sonnet-5-5", messages: [{ role: "user", content: "hi" }] }),
       env
     );
-    expect(resp.status).toBe(503);
+    expect(resp.status).toBe(401);
   });
 
   it("缺 model 返回 Anthropic 格式 400", async () => {

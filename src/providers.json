@@ -1,0 +1,44 @@
+{
+  "providers": [
+    {
+      "prefix": "@cf",
+      "type": "workers-ai",
+      "supported_formats": ["anthropic-messages", "openai-chat"]
+    },
+    {
+      "prefix": "anthropic",
+      "anthropicBaseUrl": "https://api.anthropic.com",
+      "model_match": "claude-*",
+      "supported_formats": ["anthropic-messages"],
+      "supports_classifier": true,
+      "envVar": "ANTHROPIC_API_KEY"
+    },
+    {
+      "prefix": "openai",
+      "openaiBaseUrl": "https://api.openai.com",
+      "supported_formats": ["openai-chat"]
+    },
+    {
+      "prefix": "deepseek",
+      "openaiBaseUrl": "https://api.deepseek.com",
+      "anthropicBaseUrl": "https://api.deepseek.com",
+      "supported_formats": ["openai-chat", "anthropic-messages"]
+    },
+    {
+      "prefix": "fj-189",
+      "openaiBaseUrl": "https://api-ai.fj.189.cn:9443/ai",
+      "supported_formats": ["openai-chat"],
+      "supports_classifier": false
+    },
+    {
+      "prefix": "volcengine",
+      "openaiBaseUrl": "https://ark.cn-beijing.volces.com/api/coding/v3",
+      "anthropicBaseUrl": "https://ark.cn-beijing.volces.com/api/coding",
+      "supported_formats": ["openai-chat", "anthropic-messages"],
+      "envVar": "VOLCENGINE_API_KEY"
+    }
+  ],
+  "classifier": {
+    "fallback": { "provider": "volcengine", "model": "ark-code-latest" }
+  }
+}

@@ -10,7 +10,7 @@ export function errorResponse(
 }
 
 // Anthropic 错误响应快捷构造：统一 {type:"error", error:{type,message}} 结构，
-// 免去 handleMessages / proxyToAnthropic / handleRequest 里反复手写嵌套对象
+// 免去 handleMessages / handleRequest / 各 provider 入口里反复手写嵌套对象
 export function anthropicError(status: number, type: string, message: string): Response {
   return errorResponse(status, { type: "error", error: { type, message } });
 }
