@@ -4,62 +4,29 @@ import { parseJsonBody } from "./body";
 import { buildAIOptions, convertAnthropicTools, convertAnthropicToolChoice, estimateOutputTokens } from "./ai";
 import { accumulateToolCalls, validToolCalls, collectFullText, streamAIAsSSE } from "./stream";
 import { convertAnthropicMessages, estimatePromptTokens } from "./messages";
-import { proxyToProvider } from "./proxy";
 import { routeToProvider } from "./router";
 import type { AccumulatedToolCall } from "./types";
 import type { Env } from "./env";
 
 // ===== Anthropic Messages 兼容接口：按模型 ID 分流 =====
-// @cf/* 模型走 Workers AI 转换；其余（claude-* 等）透传到 api.anthropic.com。
-// 透传分支保留 anthropic-beta / safeguards / safeguard_results，使 Claude Code
-// auto mode 的 server-side classifier 检查可生效（不再产生额外计费）。
+// provider 前缀走 routeToProvider（@cf 为 workers-ai 转换分支，claude-* 按 anthropic provider
+// 的 model_match 归属透传到 api.anthropic.com）；均保留 anthropic-beta / safeguards 字段，
+// 使 Claude Code auto mode 的 server-side classifier 检查可生效（不再产生额外计费）。
 export async function handleMessages(request: Request, env: Env): Promise<Response> {
-  // 透传分支需原样转发 body 文本（保留 safeguards 等所有字段），转换分支需解析出 model 做分流。
+  // 转换分支需解析出 model 做分流。
   const parsed = await parseJsonBody(request, anthropicError);
   if (parsed.error) return parsed.error;
-  const { body, bodyText } = parsed;
+  const { body } = parsed;
 
   const model = typeof body.model === "string" ? body.model : "";
   // 透传前先校验 model：缺失或非字符串时直接 400，省一次注定失败的上游往返
   if (!model) {
     return anthropicError(400, "invalid_request_error", "model is required");
   }
-  if (model.startsWith("@cf/")) {
-    // 转换分支需要遍历 body.messages；非数组会在 for...of 抛 TypeError → 500，应 400
-    if (!Array.isArray(body.messages)) {
-      return anthropicError(400, "invalid_request_error", "messages must be an array");
-    }
-    return handleMessagesViaWorkersAI(env, body);
-  }
-  // Provider 分流：命中 provider 前缀走透传/转换，未命中（裸 claude-*）走 Anthropic 直转
-  const routed = await routeToProvider(request, "anthropic-messages", body, anthropicError);
+  // Provider 分流：@cf 走 Workers AI 转换（回调注入避免循环依赖），其余走透传/转换
+  const routed = await routeToProvider(request, env, "anthropic-messages", body, anthropicError, handleMessagesViaWorkersAI);
   if (routed) return routed;
-  return proxyToAnthropic(request, env, bodyText);
-}
-
-// 透传到 api.anthropic.com：请求原样转发，流式响应逐块透传，不缓冲、不改写。
-// 通用转发逻辑在 proxy.ts，本函数保留为薄封装（现有测试与语义入口）。
-export async function proxyToAnthropic(
-  request: Request,
-  env: Env,
-  bodyText: string
-): Promise<Response> {
-  const apiKey = env.ANTHROPIC_API_KEY ?? request.headers.get("x-api-key") ?? "";
-  if (!apiKey) {
-    return anthropicError(503, "configuration_error", "ANTHROPIC_API_KEY not set");
-  }
-  const url = `https://api.anthropic.com/v1/messages${new URL(request.url).search}`;
-  // 仅 anthropicBaseUrl 生效（authHeader=anthropic），openaiBaseUrl 留空避免误导
-  return proxyToProvider(request, {
-    prefix: "anthropic",
-    anthropicBaseUrl: url,
-    supported_formats: ["anthropic-messages"],
-  }, bodyText, {
-    apiKey,
-    authHeader: "anthropic",
-    url,
-    anthropicStyle: true,
-  });
+  return anthropicError(400, "invalid_request_error", `model '${model}' does not match any provider`);
 }
 
 // Workers AI 转换分支：把 Anthropic Messages 请求转成 Workers AI 调用，

@@ -25,6 +25,84 @@ function makeGatewayEnv(): Env {
 describe("provider 分流: /v1/chat/completions（OpenAI 入口）", () => {
   const env = makeGatewayEnv();
 
+  it("分类器请求（beta 头 + safeguards）打到 fj-189 → 改写转发 volcengine/ark-code-latest", async () => {
+    // 兜底 provider volcengine 配了 envVar：VOLCENGINE_API_KEY，env 需注入才命中改写分支
+    const fbEnv = { AI: { run: vi.fn() } as unknown as Env["AI"], VOLCENGINE_API_KEY: "volc-key" } as Env;
+    mockUpstream(200, '{"content":[{"type":"text","text":"verdict"}]}');
+    const req = new Request("https://g.example.com/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer sk-fj",
+        "anthropic-beta": "dangerous-tool-use-2026-09-03",
+      },
+      body: JSON.stringify({
+        model: "fj-189/fj-chat",
+        messages: [{ role: "user", content: "hi" }],
+        safeguards: [{ type: "none" }],
+      }),
+    });
+    const resp = await handleRequest(req, fbEnv);
+    expect(resp.status).toBe(200);
+    const fetchCalls = (globalThis.fetch as any).mock.calls;
+    expect(fetchCalls[0][0].url).toBe("https://ark.cn-beijing.volces.com/api/coding/v3/v1/chat/completions");
+    const upstreamBody = JSON.parse(await (fetchCalls[0][0] as Request).text());
+    expect(upstreamBody.model).toBe("ark-code-latest");
+    expect(upstreamBody.safeguards).toEqual([{ type: "none" }]);
+  });
+
+  it("分类器请求直接打到兜底 provider（volcengine）→ 不二次改写，model 保持", async () => {
+    // 兜底改写只发生一次：volcengine 自身收到分类器请求时不再改写
+    const fbEnv = { AI: { run: vi.fn() } as unknown as Env["AI"], VOLCENGINE_API_KEY: "volc-key" } as Env;
+    mockUpstream(200, '{"content":[{"type":"text","text":"verdict"}]}');
+    const req = new Request("https://g.example.com/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer volc-key",
+        "anthropic-beta": "dangerous-tool-use-2026-09-03",
+      },
+      body: JSON.stringify({
+        model: "volcengine/ark-code",
+        messages: [{ role: "user", content: "hi" }],
+        safeguards: [{ type: "none" }],
+      }),
+    });
+    const resp = await handleRequest(req, fbEnv);
+    expect(resp.status).toBe(200);
+    const fetchCalls = (globalThis.fetch as any).mock.calls;
+    const upstreamBody = JSON.parse(await (fetchCalls[0][0] as Request).text());
+    expect(upstreamBody.model).toBe("ark-code"); // 未二次改写为 ark-code-latest
+  });
+
+  it("兜底 provider 未配 envVar（模拟）→ 分类器请求原样透传原 provider + 告警", async () => {
+    // 本用例用未注入兜底凭证的 makeGatewayEnv() 模拟「兜底 provider 凭证落空」
+    mockUpstream(200, '{"content":[{"type":"text","text":"hi"}]}');
+    const req = new Request("https://g.example.com/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer sk-fj",
+        "anthropic-beta": "dangerous-tool-use-2026-09-03",
+      },
+      body: JSON.stringify({
+        model: "fj-189/fj-chat",
+        messages: [{ role: "user", content: "hi" }],
+        safeguards: [{ type: "none" }],
+      }),
+    });
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const resp = await handleRequest(req, makeGatewayEnv());
+    expect(resp.status).toBe(200);
+    const fetchCalls = (globalThis.fetch as any).mock.calls;
+    // 原样透传：仍发往 fj-189 的 URL，model 去前缀后原样（未改写）
+    expect(fetchCalls[0][0].url).toBe("https://api-ai.fj.189.cn:9443/ai/v1/chat/completions");
+    const upstreamBody = JSON.parse(await (fetchCalls[0][0] as Request).text());
+    expect(upstreamBody.model).toBe("fj-chat");
+    expect(warnSpy).toHaveBeenCalled();
+    warnSpy.mockRestore();
+  });
+
   it("openai/gpt-4o 直转上游：Authorization 透传 + body 原样", async () => {
     mockUpstream(200, '{"choices":[{"message":{"content":"hi"}}]}');
     const req = new Request("https://g.example.com/v1/chat/completions", {
@@ -99,6 +177,19 @@ describe("provider 分流: /v1/chat/completions（OpenAI 入口）", () => {
     expect(text).toContain('"usage":{');
   });
 
+  it("@cf/* 经 OpenAI 入口走 Workers AI 转换（Review Focus：workers-ai 双入口）", async () => {
+    const cfEnv = makeEnv(['data: {"response":"hi"}']);
+    const req = new Request("https://g.example.com/v1/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer sk-x" },
+      body: JSON.stringify({ model: "@cf/zai-org/glm-4.7-flash", messages: [{ role: "user", content: "hi" }] }),
+    });
+    const resp = await handleRequest(req, cfEnv);
+    expect(resp.status).toBe(200);
+    expect((globalThis.fetch as any).mock.calls.length).toBe(0); // 不走代理 fetch
+    expect(cfEnv.AI.run).toHaveBeenCalledTimes(1);
+  });
+
   it("未配置前缀 → 400 列出可用前缀", async () => {
     const req = new Request("https://g.example.com/v1/chat/completions", {
       method: "POST",
@@ -110,18 +201,6 @@ describe("provider 分流: /v1/chat/completions（OpenAI 入口）", () => {
     const data = await resp.json();
     expect(data.error.message).toContain("Unknown provider prefix 'unknown'");
     expect(data.error.message).toContain("openai");
-  });
-
-  it("@cf/* 走原有 Workers AI 分支（回归）", async () => {
-    const cfEnv = makeEnv(['data: {"response":"hi"}']);
-    const req = new Request("https://g.example.com/v1/chat/completions", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: "Bearer sk-x" },
-      body: JSON.stringify({ model: "@cf/zai-org/glm-4.7-flash", messages: [{ role: "user", content: "hi" }] }),
-    });
-    const resp = await handleRequest(req, cfEnv);
-    expect(resp.status).toBe(200);
-    expect((globalThis.fetch as any).mock.calls.length).toBe(0);
   });
 });
 

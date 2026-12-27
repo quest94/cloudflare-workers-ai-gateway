@@ -8,6 +8,98 @@ import { routeToProvider } from "./router";
 import type { AccumulatedToolCall } from "./types";
 import type { Env } from "./env";
 
+// Workers AI 转换分支（OpenAI 入口）：@cf/* 等经路由分到 workers-ai provider 时走此分支。
+// 与 handleChatCompletions 共用 Workers AI 调用与 OpenAI 封装（runWorkersAIAsOpenAI）。
+export async function handleViaWorkersAI(env: Env, body: any): Promise<Response> {
+  const model = body.model as string;
+  const stream = body.stream === true;
+  const includeUsage = body.stream_options?.include_usage === true;
+  const aiMessages = convertOpenAIMessages(body.messages);
+  if (!aiMessages.length) {
+    return openaiError(400, "invalid_request_error", "messages must not be empty");
+  }
+  const aiOptions = buildAIOptions(body, aiMessages, {
+    tools: Array.isArray(body.tools) && body.tools.length ? body.tools : undefined,
+    tool_choice: body.tool_choice,
+  });
+  return runWorkersAIAsOpenAI(env, model, aiOptions, stream, includeUsage);
+}
+
+// Workers AI 调用 → OpenAI chat.completion(.chunk) 封装（handleChatCompletions 与
+// handleViaWorkersAI 共用：调用 Workers AI 后按 stream 分支封装输出）
+async function runWorkersAIAsOpenAI(
+  env: Env,
+  model: string,
+  aiOptions: any,
+  stream: boolean,
+  includeUsage: boolean
+): Promise<Response> {
+  try {
+    // @ts-ignore
+    const aiResponse = await env.AI.run(model, aiOptions);
+    if (stream) {
+      const completionId = genId("chatcmpl");
+      const created = Math.floor(Date.now() / 1000);
+      const chunk = (delta: Record<string, unknown>, finishReason: string | null, usage?: any) => ({
+        id: completionId,
+        object: "chat.completion.chunk",
+        created,
+        model,
+        choices: [{ index: 0, delta, finish_reason: finishReason }],
+        ...(usage ? { usage } : {}),
+      });
+      let completionTokens = 0;
+      let rawText = "";
+      const toolCallStore: AccumulatedToolCall[] = [];
+      return new Response(streamAIAsSSE(aiResponse as unknown as AsyncIterable<string | Uint8Array>, {
+        heartbeat: (send) => send(`: heartbeat\n\n`),
+        onStart: (send) => send(`data: ${JSON.stringify(chunk({ role: "assistant", content: "" }, null))}\n\n`),
+        onText: (text, send) => {
+          rawText += text;
+          send(`data: ${JSON.stringify(chunk({ content: text }, null))}\n\n`);
+        },
+        onToolCalls: (toolCalls) => accumulateToolCalls(toolCallStore, toolCalls),
+        onDone: (send) => {
+          const tools = validToolCalls(toolCallStore);
+          completionTokens = estimateOutputTokens(rawText, tools);
+          send(`data: ${JSON.stringify(chunk({}, tools.length ? "tool_calls" : "stop"))}\n\n`);
+          if (includeUsage) {
+            send(`data: ${JSON.stringify(chunk({}, tools.length ? "tool_calls" : "stop", {
+              prompt_tokens: 0,
+              completion_tokens: completionTokens,
+              total_tokens: completionTokens,
+            }))}\n\n`);
+          }
+          send("data: [DONE]\n\n");
+        },
+        onError: (e, send) =>
+          send(`data: ${JSON.stringify({ error: { message: String(e?.message ?? e), type: "api_error" } })}\n\n`),
+      }).body, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+    }
+    const { text: fullText, toolCalls: tools } = await collectFullText(aiResponse as unknown as AsyncIterable<string | Uint8Array>);
+    const completionTokens = estimateOutputTokens(fullText, tools);
+    const responseData = {
+      id: genId("chatcmpl"),
+      object: "chat.completion",
+      created: Math.floor(Date.now() / 1000),
+      model,
+      // prompt_tokens 硬编码 0：workers-ai 分支不经 estimatePromptTokens（与 handleChatCompletions
+      // 的 promptTokens 估算不一致），Workers AI 响应体不返回输入 token 数，暂无可用来源
+      usage: { prompt_tokens: 0, completion_tokens: completionTokens, total_tokens: completionTokens },
+      choices: [{
+        index: 0,
+        message: { role: "assistant", content: fullText || (tools.length ? null : "") },
+        ...(tools.length ? { tool_calls: tools.map((t, i) => ({ id: t.id || genId("call"), type: "function", index: i, function: { name: t.name, arguments: t.arguments || "{}" } })) } : {}),
+        finish_reason: tools.length ? "tool_calls" : "stop",
+      }],
+    };
+    return new Response(JSON.stringify(responseData), { headers: { "Content-Type": "application/json; charset=utf-8" } });
+  } catch (e: any) {
+    if (isModelNotFound(e)) return openaiError(404, "invalid_request_error", `Model '${model}' not found`);
+    return openaiError(500, "api_error", String(e?.message ?? e));
+  }
+}
+
 // OpenAI 兼容接口 /v1/chat/completions：校验参数、转成 Workers AI 调用，
 // 再把 Workers AI 的 SSE 输出按 stream 重新封装为 OpenAI 格式。
 export async function handleChatCompletions(request: Request, env: Env): Promise<Response> {
@@ -22,8 +114,9 @@ export async function handleChatCompletions(request: Request, env: Env): Promise
       return openaiError(400, "invalid_request_error", "model and messages are required, messages must be an array");
     }
 
-    // Provider 分流：命中 provider 前缀走透传/转换，未命中（@cf/* 等）走 Workers AI
-    const routed = await routeToProvider(request, "openai-chat", body, openaiError);
+    // Provider 分流：命中 provider 前缀走透传/转换；workers-ai provider 的 OpenAI 入口
+    // 走 Workers AI 转换（@cf/* 兼容），未命中（裸模型名等）走 Workers AI
+    const routed = await routeToProvider(request, env, "openai-chat", body, openaiError, handleViaWorkersAI);
     if (routed) return routed;
 
     // 检查是否需要返回 usage
