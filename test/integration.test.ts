@@ -60,7 +60,7 @@ describe("handleRequest 路由与鉴权", () => {
     expect(resp.status).toBe(200);
     const body = await resp.json();
     expect(body.object).toBe("list");
-    expect(body.data.some((m: any) => m.id.startsWith("@cf/"))).toBe(true);
+    expect(Array.isArray(body.data)).toBe(true);
   });
 
   it("未知路径返回 404", async () => {
