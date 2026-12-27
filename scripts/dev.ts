@@ -9,6 +9,15 @@ import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const PORT = process.env.PORT ? Number(process.env.PORT) : 8787;
+if (!Number.isFinite(PORT)) {
+  console.error(`无效 PORT: ${process.env.PORT}`);
+  process.exit(1);
+}
+
+// .dev.vars 路径锚定脚本位置（scripts/ 的上一级），不依赖 cwd；
+// 注：从仓库根运行时两个候选路径指向同一文件，回退分支不可达，仅在从其他目录启动时生效
+const scriptDir = dirname(fileURLToPath(import.meta.url));
+const candidates = [join(scriptDir, "..", ".dev.vars"), join(process.cwd(), ".dev.vars")];
 
 // 读 .dev.vars（同步，server 启动前完成）
 const env: Env = {
@@ -16,15 +25,20 @@ const env: Env = {
   ACCESS_API_KEY: undefined,
   ANTHROPIC_API_KEY: undefined,
 };
-try {
-  const varsPath = join(process.cwd(), ".dev.vars");
-  if (existsSync(varsPath)) {
-    for (const line of readFileSync(varsPath, "utf-8").split("\n")) {
-      const m = line.match(/^([A-Z_]+)=(.*)$/);
-      if (m) (env as any)[m[1]] = m[2];
-    }
+// 凭证加载：.dev.vars 文件打底（锚定脚本位置，不依赖 cwd；脚本目录未命中回退 cwd），
+// process.env 同名覆盖——shell 里 export VOLCENGINE_API_KEY=... 即可，不写文件。
+// process.env 仅叠加全大写键（Worker 只按名取特定键，其余键惰性无害）。
+for (const varsPath of candidates) {
+  if (!existsSync(varsPath)) continue;
+  for (const line of readFileSync(varsPath, "utf-8").split("\n")) {
+    const m = line.match(/^([A-Z_]+)=(.*)$/);
+    if (m) (env as any)[m[1]] = m[2];
   }
-} catch {}
+  break;
+}
+for (const [k, v] of Object.entries(process.env)) {
+  if (v !== undefined && /^[A-Z_]+$/.test(k)) (env as any)[k] = v;
+}
 
 const handler = async (req: any, res: any) => {
   const url = new URL(req.url, `http://localhost:${PORT}`);
@@ -58,17 +72,33 @@ const handler = async (req: any, res: any) => {
       console.log(`  响应体: ${respBody}`);
     } catch {}
   }
-  res.writeHead(response.status, Object.fromEntries(response.headers));
+  // set-cookie 多值头在 Node http 下是数组，Object.fromEntries 会序列化成 [object Array]，展开为多行
+  const respHeaders: Record<string, string | string[]> = {};
+  for (const [k, v] of response.headers) {
+    if (respHeaders[k]) {
+      const prev = respHeaders[k];
+      respHeaders[k] = Array.isArray(prev) ? [...prev, v] : [prev, v];
+    } else {
+      respHeaders[k] = v;
+    }
+  }
+  res.writeHead(response.status, respHeaders);
   const body = response.body;
   if (body) {
     const reader = body.getReader();
+    // pump 异常兜底：上游流中途失败时关闭连接，否则客户端挂起
     const pump = async () => {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        res.write(Buffer.from(value));
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          res.write(Buffer.from(value));
+        }
+      } catch (e) {
+        console.error(`[流中断] ${String(e)}`);
+      } finally {
+        res.end();
       }
-      res.end();
     };
     pump();
   } else {
@@ -88,8 +118,10 @@ globalThis.fetch = async (input: any, init?: any) => {
     reqBodyText = init.body;
   }
   const resp = await realFetch(input, init);
+  // 流式响应（text/event-stream）不嗅探错误体：clone().text() 会缓冲整条流，破坏流式转发
+  const isStream = resp.headers.get("content-type")?.includes("text/event-stream") ?? false;
   // !resp.ok 之外，200 但 body 是 {"error":...} 的上游也要打印（部分 provider 以 200 返回错误）
-  const looksLikeError = resp.ok && /^\s*["']?error["']?\s*:/.test(await resp.clone().text().catch(() => ""));
+  const looksLikeError = !isStream && resp.ok && /^\s*["']?error["']?\s*:/.test(await resp.clone().text().catch(() => ""));
   if (!resp.ok || looksLikeError) {
     try {
       const reqUrl = input instanceof Request ? input.url : String(input);
@@ -110,5 +142,17 @@ globalThis.fetch = async (input: any, init?: any) => {
 const s = createServer(handler);
 s.listen(PORT, () => {
   console.log(`dev.ts listening on http://localhost:${PORT}`);
-  console.log(`  ACCESS_API_KEY: ${env.ACCESS_API_KEY ? "set" : "not set"}`);
+  // 列出网关关心的凭证键（仅键名，不打印值）——兜底改写链路依赖这些键，缺失即静默降级
+  try {
+    const providers = JSON.parse(readFileSync(join(scriptDir, "..", "src", "providers.json"), "utf-8"));
+    // providers.json 中 providers 为数组；按数组遍历取 envVar
+    const wanted = new Set(["ACCESS_API_KEY", "ANTHROPIC_API_KEY"]);
+    for (const p of (Array.isArray(providers.providers) ? providers.providers : [])) {
+      if (typeof p === "object" && p && typeof (p as any).envVar === "string") wanted.add((p as any).envVar);
+    }
+    const configured = [...wanted].filter((k) => (env as any)[k]);
+    console.log(`  已配凭证: ${configured.length ? configured.join(", ") : "(none)"}`);
+  } catch (e) {
+    console.log(`  已配凭证: (providers.json 读取失败: ${String(e)})`);
+  }
 });
