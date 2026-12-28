@@ -3,6 +3,7 @@
 // 被测代码只用了 Request/Response/fetch/ReadableStream（Node 18+ 原生支持）。
 import { handleRequest } from "../src/entry/index";
 import type { Env } from "../src/common/env";
+import { logToFile, resolveLogFile } from "./log";
 import { createServer } from "node:http";
 import { readFileSync, existsSync } from "node:fs";
 import { join, dirname } from "node:path";
@@ -139,8 +140,27 @@ globalThis.fetch = async (input: any, init?: any) => {
   return resp;
 };
 
+// 日志镜像写文件（超 10MB 轮转，保留 5 份；LOG_FILE 可覆盖路径）
+{
+  const realLog = console.log;
+  const realError = console.error;
+  const toLine = (args: unknown[]) =>
+    args.map((a) => (typeof a === "string" ? a : JSON.stringify(a))).join(" ");
+  console.log = (...args: unknown[]) => {
+    const line = toLine(args);
+    realLog(line);
+    logToFile(line);
+  };
+  console.error = (...args: unknown[]) => {
+    const line = toLine(args);
+    realError(line);
+    logToFile(line);
+  };
+}
+
 const s = createServer(handler);
 s.listen(PORT, () => {
+  console.log(`日志同时写入 ${resolveLogFile()}（超 10MB 轮转，保留 5 份）`);
   console.log(`dev.ts listening on http://localhost:${PORT}`);
   // 列出网关关心的凭证键（仅键名，不打印值）——兜底改写链路依赖这些键，缺失即静默降级
   try {
