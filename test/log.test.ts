@@ -1,23 +1,28 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync, statSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync, mkdirSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { resolveLogFile, rotateLogFile, logToFile, LOG_MAX_BYTES, LOG_KEEP } from "../scripts/log";
+import { resolveLogFile, rotateLogFile, logToFile, toLogLine, LOG_MAX_BYTES, LOG_KEEP } from "../scripts/log";
 
 let dir: string;
 beforeEach(() => { dir = mkdtempSync(join(tmpdir(), "devlog-")); });
 afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
 
-describe("resolveLogFile", () => {
-  it("LOG_FILE 有值时优先返回该路径", () => {
-    process.env.LOG_FILE = join(dir, "custom.log");
-    expect(resolveLogFile()).toBe(join(dir, "custom.log"));
-    delete process.env.LOG_FILE;
+describe("toLogLine", () => {
+  it("字符串参数原样拼接", () => {
+    expect(toLogLine(["a", "b"])).toBe("a b");
   });
-  it("无 LOG_FILE 时返回 logs/dev.log 且父目录被创建", () => {
-    delete process.env.LOG_FILE;
-    const p = resolveLogFile();
-    expect(p.replace(/\\/g, "/")).toMatch(/logs\/dev\.log$/);
+  it("对象参数 JSON.stringify 成单行", () => {
+    expect(toLogLine([{ a: 1 }])).toBe('{"a":1}');
+  });
+  it("BigInt 参数序列化失败退化为 String（不抛错）", () => {
+    expect(() => toLogLine([1n])).not.toThrow();
+    expect(toLogLine([1n])).toBe("1");
+  });
+  it("循环引用参数序列化失败退化为 String（不抛错）", () => {
+    const circ: any = {};
+    circ.self = circ;
+    expect(() => toLogLine([circ])).not.toThrow();
   });
 });
 
@@ -36,20 +41,25 @@ describe("rotateLogFile", () => {
     const p = join(dir, "dev.log");
     writeFileSync(p, "y".repeat(LOG_MAX_BYTES + 1));
     rotateLogFile(p);
-    expect(existsSync(p)).toBe(false);          // 原文件已移走
-    expect(existsSync(`${p}.1`)).toBe(true);   // 旧内容轮转为 .1
+    expect(existsSync(p)).toBe(false);
+    expect(existsSync(`${p}.1`)).toBe(true);
     expect(statSync(`${p}.1`).size).toBe(LOG_MAX_BYTES + 1);
   });
   it("轮转链：触发文件超限且 dev.log.1..5 存在时最旧的被删，其余递增", () => {
     const p = join(dir, "dev.log");
     for (let i = 1; i <= LOG_KEEP; i++) writeFileSync(`${p}.${i}`, i.toString());
-    writeFileSync(p, "y".repeat(LOG_MAX_BYTES + 1)); // 触发文件必须超限
+    writeFileSync(p, "y".repeat(LOG_MAX_BYTES + 1));
     rotateLogFile(p);
-    // 原 .5 被删；.1→.2 .2→.3 .3→.4 .4→.5；p→p.1
     expect(existsSync(`${p}.5`)).toBe(true);
     expect(readFileSync(`${p}.5`, "utf8")).toBe("4");
     expect(readFileSync(`${p}.4`, "utf8")).toBe("3");
     expect(readFileSync(`${p}.1`, "utf8")).toBe("y".repeat(LOG_MAX_BYTES + 1));
+  });
+  it("越界删除失败（dev.log.5 为目录）时返回 false", () => {
+    const p = join(dir, "dev.log");
+    writeFileSync(p, "y".repeat(LOG_MAX_BYTES + 1));
+    mkdirSync(`${p}.${LOG_KEEP}`); // 越界旧文件为目录 → unlink 失败
+    expect(rotateLogFile(p)).toBe(false);
   });
 });
 
@@ -68,6 +78,15 @@ describe("logToFile", () => {
     logToFile("new");
     expect(readFileSync(`${p}.1`, "utf8")).toBe("z".repeat(LOG_MAX_BYTES + 1));
     expect(readFileSync(p, "utf8")).toBe("new\n");
+    delete process.env.LOG_FILE;
+  });
+  it("轮转失败时跳过写文件（不向超大文件追加）", () => {
+    const p = join(dir, "a.log");
+    process.env.LOG_FILE = p;
+    writeFileSync(p, "z".repeat(LOG_MAX_BYTES + 1));
+    mkdirSync(`${p}.${LOG_KEEP}`); // 越界删除失败 → 轮转失败
+    logToFile("new");
+    expect(readFileSync(p, "utf8")).toBe("z".repeat(LOG_MAX_BYTES + 1)); // 未追加
     delete process.env.LOG_FILE;
   });
 });

@@ -3,7 +3,7 @@
 // 被测代码只用了 Request/Response/fetch/ReadableStream（Node 18+ 原生支持）。
 import { handleRequest } from "../src/entry/index";
 import type { Env } from "../src/common/env";
-import { logToFile, resolveLogFile } from "./log";
+import { logToFile, resolveLogFile, toLogLine } from "./log";
 import { createServer } from "node:http";
 import { readFileSync, existsSync } from "node:fs";
 import { join, dirname } from "node:path";
@@ -144,15 +144,13 @@ globalThis.fetch = async (input: any, init?: any) => {
 {
   const realLog = console.log;
   const realError = console.error;
-  const toLine = (args: unknown[]) =>
-    args.map((a) => (typeof a === "string" ? a : JSON.stringify(a))).join(" ");
   console.log = (...args: unknown[]) => {
-    const line = toLine(args);
+    const line = toLogLine(args);
     realLog(line);
     logToFile(line);
   };
   console.error = (...args: unknown[]) => {
-    const line = toLine(args);
+    const line = toLogLine(args);
     realError(line);
     logToFile(line);
   };

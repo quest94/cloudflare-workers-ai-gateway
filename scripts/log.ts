@@ -17,25 +17,42 @@ export function resolveLogFile(): string {
   return p;
 }
 
-// 超限轮转：p.4→p.5 … p.1→p.2，p→p.1；越界旧文件先删；各段 rename 尽力而为不中断
-export function rotateLogFile(filePath: string): void {
-  if (!existsSync(filePath)) return;
-  if (statSync(filePath).size < LOG_MAX_BYTES) return;
+// console 参数序列化成单行文本：字符串原样，对象 JSON.stringify；
+// 序列化失败（BigInt / 循环引用）退化为 String(a)，保证不抛错吞掉日志
+export function toLogLine(args: unknown[]): string {
+  return args
+    .map((a) => {
+      if (typeof a === "string") return a;
+      try {
+        return JSON.stringify(a) ?? String(a);
+      } catch {
+        return String(a);
+      }
+    })
+    .join(" ");
+}
+
+// 超限轮转：p.4→p.5 … p.1→p.2，p→p.1；越界旧文件先删；各段尽力而为不中断
+// 返回 true 表示轮转完成；任一段失败返回 false（调用方据此跳过写文件，避免静默膨胀）
+export function rotateLogFile(filePath: string): boolean {
+  if (!existsSync(filePath)) return true;
+  if (statSync(filePath).size < LOG_MAX_BYTES) return true;
   const oldest = `${filePath}.${LOG_KEEP}`;
   if (existsSync(oldest)) {
-    try { unlinkSync(oldest); } catch { /* 尽力而为：删除失败不中断链 */ }
+    try { unlinkSync(oldest); } catch { return false; }
   }
   for (let i = LOG_KEEP - 1; i >= 1; i--) {
     const src = `${filePath}.${i}`;
     if (!existsSync(src)) continue;
-    try { renameSync(src, `${filePath}.${i + 1}`); } catch { /* 尽力而为 */ }
+    try { renameSync(src, `${filePath}.${i + 1}`); } catch { return false; }
   }
-  try { renameSync(filePath, `${filePath}.1`); } catch { /* 尽力而为 */ }
+  try { renameSync(filePath, `${filePath}.1`); } catch { return false; }
+  return true;
 }
 
-// 终端日志镜像写文件：写前轮转，追加补尾换行
+// 终端日志镜像写文件：写前轮转；轮转失败时跳过写文件（不向超大文件追加）
 export function logToFile(line: string): void {
   const p = resolveLogFile();
-  rotateLogFile(p);
+  if (!rotateLogFile(p)) return;
   appendFileSync(p, line.endsWith("\n") ? line : `${line}\n`);
 }
