@@ -4,8 +4,8 @@ import {
   streamOpenAIAsAnthropicEvents,
   upstreamOpenAIAsAnthropic,
   upstreamAnthropicAsOpenAI,
-} from "../src/response";
-import { collectUpstream } from "../src/response";
+} from "../src/upstream/response";
+import { collectUpstream } from "../src/upstream/response";
 
 async function* sseLines(lines: string[]): AsyncIterable<string> {
   for (const line of lines) yield line + "\n";

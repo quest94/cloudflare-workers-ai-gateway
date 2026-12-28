@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
-import { parseJsonBody } from "../src/body";
-import { openaiError, anthropicError } from "../src/errors";
+import { parseJsonBody } from "../src/common/body";
+import { openaiError, anthropicError } from "../src/common/errors";
 
 function req(body: string): Request {
   return new Request("https://x/v1/chat/completions", { method: "POST", body });

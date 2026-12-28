@@ -1,8 +1,8 @@
 // 轻量本地启动：绕过 wrangler，直接用 Node HTTP server 跑 Worker 的 fetch handler。
 // 用法：npx tsx scripts/dev.ts
 // 被测代码只用了 Request/Response/fetch/ReadableStream（Node 18+ 原生支持）。
-import { handleRequest } from "../src/index";
-import type { Env } from "../src/env";
+import { handleRequest } from "../src/entry/index";
+import type { Env } from "../src/common/env";
 import { createServer } from "node:http";
 import { readFileSync, existsSync } from "node:fs";
 import { join, dirname } from "node:path";
@@ -144,7 +144,7 @@ s.listen(PORT, () => {
   console.log(`dev.ts listening on http://localhost:${PORT}`);
   // 列出网关关心的凭证键（仅键名，不打印值）——兜底改写链路依赖这些键，缺失即静默降级
   try {
-    const providers = JSON.parse(readFileSync(join(scriptDir, "..", "src", "providers.json"), "utf-8"));
+    const providers = JSON.parse(readFileSync(join(scriptDir, "..", "src", "routing", "providers.json"), "utf-8"));
     // providers.json 中 providers 为数组；按数组遍历取 envVar
     const wanted = new Set(["ACCESS_API_KEY", "ANTHROPIC_API_KEY"]);
     for (const p of (Array.isArray(providers.providers) ? providers.providers : [])) {

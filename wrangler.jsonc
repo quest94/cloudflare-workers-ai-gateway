@@ -1,6 +1,6 @@
 {
   "compatibility_date": "2025-10-08",
-  "main": "src/index.ts",
+  "main": "src/entry/index.ts",
   "name": "workers-ai-gateway",
   "upload_source_maps": true,
   "hide_source_maps": true,

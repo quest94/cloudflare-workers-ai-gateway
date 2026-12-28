@@ -1,45 +1,34 @@
-import { genId } from "./utils";
-import { HEARTBEAT_MS, STALL_TIMEOUT_MS } from "./constants";
-import type { AccumulatedToolCall } from "./types";
+import { genId, safeReturn } from "../common/utils";
+import { HEARTBEAT_MS, STALL_TIMEOUT_MS } from "../common/constants";
+import type { AccumulatedToolCall } from "../common/types";
+import { sseDataLines } from "./sse";
 
 // ===== Provider SSE → 前端 SSE 响应转换 =====
-// 两条新链路（上游是第三方 provider，不是 Workers AI）：
+// 两条链路（上游是 HTTP provider）：
 //   1. Anthropic 上游 → OpenAI 前端 chunk（openaiChatToAnthropic 方向）
 //   2. OpenAI 上游 → Anthropic 前端事件（anthropicToOpenAIChat 方向）
 // 上游 SSE 逐行容错解析（沿用 sse.ts 语义），响应侧复用心跳 / stall 骨架。
 
-// 从上游原始块（字符串或 Uint8Array）逐行抽取 data: JSON 行。
-// 与 parseSSEChunks 相同的容错：跨 chunk 缓冲、忽略注释行与 [DONE]。
+// 从上游原始行（字符串或 Uint8Array）逐行抽取 data: JSON 行。
+// 行缓冲与切分复用 sse.ts 的 sseDataLines，本函数只做行级容错过滤。
+function handleData(line: string): any | undefined {
+  const trimmed = line.trim();
+  if (!trimmed || trimmed.startsWith(":")) return undefined;
+  if (trimmed === "data: [DONE]") return undefined;
+  const json = trimmed.replace(/^data:\s*/, "");
+  if (!json) return undefined;
+  try {
+    return JSON.parse(json);
+  } catch {
+    return undefined; // 忽略坏行
+  }
+}
+
 export async function* parseDataLines(
   rawChunks: AsyncIterable<string | Uint8Array>
 ): AsyncGenerator<any> {
-  const decoder = new TextDecoder();
-  let buffer = "";
-  const handleData = (data: string): any | undefined => {
-    const trimmed = data.trim();
-    if (!trimmed || trimmed.startsWith(":")) return undefined;
-    if (trimmed === "data: [DONE]") return undefined;
-    const json = trimmed.replace(/^data:\s*/, "");
-    if (!json) return undefined;
-    try {
-      return JSON.parse(json);
-    } catch {
-      return undefined; // 忽略坏行
-    }
-  };
-  for await (const chunk of rawChunks) {
-    const raw = typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true });
-    buffer += raw;
-    const lines = buffer.split("\n");
-    buffer = lines.pop() || "";
-    for (const line of lines) {
-      const parsed = handleData(line);
-      if (parsed !== undefined) yield parsed;
-    }
-  }
-  const tail = decoder.decode();
-  if (tail) {
-    const parsed = handleData(tail);
+  for await (const line of sseDataLines(rawChunks)) {
+    const parsed = handleData(line);
     if (parsed !== undefined) yield parsed;
   }
 }
@@ -78,8 +67,11 @@ function createSSEStream(
         const idle = now - lastActivity;
         if (idle >= STALL_TIMEOUT_MS) {
           hooks.onError(new Error(`Upstream stream stalled for over ${STALL_TIMEOUT_MS}ms`), send);
+          // 置位 cancelled：阻止后续 onEvent / onDone 再写入已关闭的流
           cancelled = true;
           stopTick();
+          // 与 stream.ts 对齐：显式终止上游消费，不依赖 isolate 销毁回收连接
+          safeReturn(consume);
           try { controller.close(); } catch { /* 流已被客户端取消 */ }
         } else if (idle >= HEARTBEAT_MS && now - lastHeartbeat >= HEARTBEAT_MS) {
           lastHeartbeat = now;
@@ -99,11 +91,14 @@ function createSSEStream(
         hooks.onError(e, send);
       } finally {
         stopTick();
+        // cancel() 之后 close 会抛 TypeError，静默吞掉即可
         try { controller.close(); } catch { /* 流已被客户端取消 */ }
       }
     },
+    // 客户端断开连接时触发：置位标记并终止上游消费，与 stream.ts 对齐
     cancel() {
       cancelled = true;
+      safeReturn(consume);
     },
   });
 

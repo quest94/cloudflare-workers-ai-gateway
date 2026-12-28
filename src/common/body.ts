@@ -11,8 +11,10 @@ export async function parseJsonBody(
   err: (status: number, type: string, message: string) => Response
 ): Promise<JsonBodyResult> {
   const bodyText = await request.text();
-  // chunked 无 content-length 时前面的 content-length 拦截会漏过，这里补一道防御性检查
-  if (bodyText.length > MAX_BODY_BYTES) {
+  // 按 UTF-8 字节数而非 UTF-16 码元长度比较：中文 1 字符 3 字节，码元比较会放行大于 10MB 的 body。
+  // encodeInto 复用输出缓冲区（按上限预分配），避免大 body 下 encode() 整份复制
+  const byteCount = new TextEncoder().encodeInto(bodyText, new Uint8Array(MAX_BODY_BYTES + 3)).written;
+  if (byteCount > MAX_BODY_BYTES) {
     return { error: err(413, "invalid_request_error", "payload too large") };
   }
   let body: any;

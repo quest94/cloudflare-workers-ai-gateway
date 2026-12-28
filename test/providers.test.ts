@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
-import { findProvider, listPrefixes, findProviderByModel, CLASSIFIER_CONFIG } from "../src/providers";
-import { splitModel, resolveApiKey, isClassifierRequest } from "../src/router";
+import { findProvider, listPrefixes, findProviderByModel, splitModel, CLASSIFIER_CONFIG } from "../src/routing/providers";
+import { resolveApiKey } from "../src/upstream/http-upstream";
+import { isClassifierRequest } from "../src/routing/classifier";
 
 describe("providers", () => {
   it("findProvider 命中已配置前缀", () => {
@@ -32,14 +33,8 @@ describe("providers: findProviderByModel", () => {
     });
   });
 
-  it("无斜杠模型名按 model_match 匹配（claude-* → anthropic provider）", () => {
-    expect(findProviderByModel("claude-sonnet-4-5")).toMatchObject({
-      provider: expect.objectContaining({ prefix: "anthropic" }),
-      upstreamModel: "claude-sonnet-4-5",
-    });
-  });
-
-  it("model_match 锚定整串：非 claude 模型不匹配 anthropic provider", () => {
+  it("无斜杠模型名不路由（只按前缀路由）→ null", () => {
+    expect(findProviderByModel("claude-sonnet-4-5")).toBeNull();
     expect(findProviderByModel("gpt-4o")).toBeNull();
   });
 
@@ -149,12 +144,16 @@ describe("router: findProviderByModel 边界", () => {
     expect(findProviderByModel("unknown-prefix/model")).toBeNull();
   });
 
+  it("无斜杠的裸模型名 → null（统一 400，与带斜杠未命中同语义）", () => {
+    expect(findProviderByModel("claude-sonnet-4-5")).toBeNull();
+  });
+
   it("前缀已配置但模型名为空 → null（router 按空模型名 400）", () => {
     expect(findProviderByModel("openai/")).toBeNull();
   });
 });
 
-describe("router: splitModel", () => {
+describe("providers: splitModel", () => {
   it("带前缀模型 ID 切分为 prefix + upstreamModel", () => {
     expect(splitModel("openai/gpt-4o")).toEqual({ prefix: "openai", upstreamModel: "gpt-4o" });
     expect(splitModel("deepseek/deepseek-chat")).toEqual({ prefix: "deepseek", upstreamModel: "deepseek-chat" });
@@ -165,8 +164,8 @@ describe("router: splitModel", () => {
     expect(splitModel("@cf/zai-org/glm-4.7-flash")).toEqual({ prefix: "@cf", upstreamModel: "zai-org/glm-4.7-flash" });
   });
 
-  it("前缀或模型名为空返回 null", () => {
+  it("前缀为空返回 null；模型名为空返回切分结果（由调用方区分 400）", () => {
     expect(splitModel("/gpt-4o")).toBeNull();
-    expect(splitModel("openai/")).toBeNull();
+    expect(splitModel("openai/")).toEqual({ prefix: "openai", upstreamModel: "" });
   });
 });

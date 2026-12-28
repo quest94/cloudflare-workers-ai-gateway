@@ -1,28 +1,28 @@
-import { CONNECT_TIMEOUT_MS } from "./constants";
-import { anthropicError, openaiError } from "./errors";
-import type { Provider } from "./providers";
+import { CONNECT_TIMEOUT_MS } from "../common/constants";
+import { anthropicError, openaiError } from "../common/errors";
+import type { Provider, RequestFormat } from "../routing/providers";
 
 export interface ProxyOptions {
   // key 值由调用方从客户端请求取出后传入（网关不持有上游凭证）
   apiKey: string;
-  // 上游凭证头格式：openai → Authorization: Bearer，anthropic → x-api-key
-  authHeader: "openai" | "anthropic";
-  // 上游 URL，按请求格式绑定（router 决定），anthropic 格式优先用 provider.anthropicBaseUrl
+  // 上游凭证头格式：openai-chat → Authorization: Bearer，anthropic-messages → x-api-key
+  authHeader: RequestFormat;
+  // 上游 URL，按请求格式绑定（router 决定），anthropic-messages 格式优先用 provider.anthropicBaseUrl
   url: string;
   // Anthropic 风格上游：透传 anthropic-beta / anthropic-version / workspace-id 请求头，
   // 响应侧保留 anthropic-* 前缀头与 Expose-Headers（Claude Code 依赖）
   anthropicStyle?: boolean;
-  // 网关侧错误体按前端入口格式返回（默认 anthropic 形态，兼容 /v1/messages 入口）
-  errorFormat?: "openai" | "anthropic";
+  // 网关侧错误体按前端入口格式返回（默认 anthropic-messages 形态，兼容 /v1/messages 入口）
+  errorFormat?: RequestFormat;
 }
 
 function errorResponseFor(
-  format: "openai" | "anthropic",
+  format: RequestFormat,
   status: number,
   type: string,
   message: string
 ): Response {
-  return format === "openai" ? openaiError(status, type, message) : anthropicError(status, type, message);
+  return format === "openai-chat" ? openaiError(status, type, message) : anthropicError(status, type, message);
 }
 
 // 通用上游转发：POST opts.url，连接超时兜底，响应头按风格透传。
@@ -34,7 +34,7 @@ export async function proxyToProvider(
   opts: ProxyOptions
 ): Promise<Response> {
   const headers = new Headers();
-  if (opts.authHeader === "openai") {
+  if (opts.authHeader === "openai-chat") {
     headers.set("Authorization", `Bearer ${opts.apiKey}`);
   } else {
     headers.set("x-api-key", opts.apiKey);
@@ -76,7 +76,7 @@ export async function proxyToProvider(
     // 提前返回 / 抛错路径才移除监听；成功路径保留，见 finally 注释
     request.signal.removeEventListener("abort", onClientAbort);
     if (connectTimedOut) {
-      return errorResponseFor(opts.errorFormat ?? "anthropic", 504, "api_error", `Upstream connect timeout after ${CONNECT_TIMEOUT_MS}ms`);
+      return errorResponseFor(opts.errorFormat ?? "anthropic-messages", 504, "api_error", `Upstream connect timeout after ${CONNECT_TIMEOUT_MS}ms`);
     }
     throw e;
   } finally {
@@ -87,7 +87,7 @@ export async function proxyToProvider(
   }
 
   if (!resp.ok && !resp.body) {
-    return errorResponseFor(opts.errorFormat ?? "anthropic", 502, "api_error", `Upstream returned ${resp.status}`);
+    return errorResponseFor(opts.errorFormat ?? "anthropic-messages", 502, "api_error", `Upstream returned ${resp.status}`);
   }
 
   // 透传响应头：body 原样转发，流式逐块不缓冲。

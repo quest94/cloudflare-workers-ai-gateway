@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { estimateTokens, extractText, safeEqual, isModelNotFound } from "../src/utils";
+import { estimateTokens, extractText, safeEqual, isModelNotFound } from "../src/common/utils";
 
 describe("estimateTokens", () => {
   it("空串返回 0", () => {

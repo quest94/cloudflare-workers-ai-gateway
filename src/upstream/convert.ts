@@ -1,4 +1,4 @@
-import { extractText } from "./utils";
+import { extractText } from "../common/utils";
 
 // ===== OpenAI chat completions ↔ Anthropic Messages 请求体转换 =====
 // 纯函数、导出可测。工具调用 / tools 的双向映射与 ai.ts 的

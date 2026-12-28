@@ -1,9 +1,13 @@
 import { describe, it, expect } from "vitest";
-import { convertOpenAIMessages, convertAnthropicMessages, estimatePromptTokens } from "../src/messages";
+import {
+  openaiChatToWorkersAI,
+  anthropicToWorkersAI,
+  buildWorkersAIOptions,
+} from "../src/upstream/workers-ai";
 
-describe("convertOpenAIMessages", () => {
+describe("openaiChatToWorkersAI", () => {
   it("过滤脏消息并拼接工具调用历史", () => {
-    const out = convertOpenAIMessages([
+    const out = openaiChatToWorkersAI([
       { content: "no-role" },
       { role: "", content: "empty-role" },
       null,
@@ -17,7 +21,7 @@ describe("convertOpenAIMessages", () => {
   });
 
   it("system 消息无论位置均收敛到数组开头", () => {
-    const out = convertOpenAIMessages([
+    const out = openaiChatToWorkersAI([
       { role: "user", content: "hi" },
       { role: "system", content: "sys" },
       { role: "user", content: "again" },
@@ -30,7 +34,7 @@ describe("convertOpenAIMessages", () => {
   });
 
   it("多条 system 合并为单条置顶，空 system 被丢弃", () => {
-    const out = convertOpenAIMessages([
+    const out = openaiChatToWorkersAI([
       { role: "user", content: "hi" },
       { role: "system", content: "a" },
       { role: "system", content: "" },
@@ -43,9 +47,9 @@ describe("convertOpenAIMessages", () => {
   });
 });
 
-describe("convertAnthropicMessages", () => {
+describe("anthropicToWorkersAI", () => {
   it("抽取 system 与 content 块", () => {
-    const out = convertAnthropicMessages({
+    const out = anthropicToWorkersAI({
       system: [{ type: "text", text: "sys" }],
       messages: [
         {
@@ -66,7 +70,7 @@ describe("convertAnthropicMessages", () => {
   });
 
   it("body.system 为 string 时提取为置顶 system", () => {
-    const out = convertAnthropicMessages({
+    const out = anthropicToWorkersAI({
       system: "you are helpful",
       messages: [{ role: "user", content: "hi" }],
     });
@@ -77,7 +81,7 @@ describe("convertAnthropicMessages", () => {
   });
 
   it("role:system 混在 messages 里也收敛到数组开头", () => {
-    const out = convertAnthropicMessages({
+    const out = anthropicToWorkersAI({
       messages: [
         { role: "user", content: "hi" },
         { role: "system", content: "sys" },
@@ -90,11 +94,42 @@ describe("convertAnthropicMessages", () => {
       { role: "user", content: "again" },
     ]);
   });
+
+  it("tool_use 文本化保留", () => {
+    const out = anthropicToWorkersAI({
+      messages: [{ role: "assistant", content: [{ type: "tool_use", name: "f", input: { a: 1 } }] }],
+    });
+    expect(out).toEqual([{ role: "assistant", content: "Tool call: f({\"a\":1})" }]);
+  });
 });
 
-describe("estimatePromptTokens", () => {
-  it("对每条消息累加", () => {
-    expect(estimatePromptTokens([{ content: "你好" }, { content: "" }])).toBe(2);
-    expect(estimatePromptTokens([])).toBe(0);
+describe("buildWorkersAIOptions", () => {
+  const msgs = [{ role: "user", content: "hi" }];
+
+  it("始终开启 stream: true", () => {
+    expect(buildWorkersAIOptions({}, msgs).stream).toBe(true);
+  });
+
+  it("有值才带采样参数，max_completion_tokens 回退", () => {
+    const o1 = buildWorkersAIOptions({ max_tokens: 10, temperature: 0.5 }, msgs);
+    expect(o1.max_tokens).toBe(10);
+    expect(o1.temperature).toBe(0.5);
+    expect(o1.top_p).toBeUndefined();
+
+    const o2 = buildWorkersAIOptions({ max_completion_tokens: 20 }, msgs);
+    expect(o2.max_tokens).toBe(20);
+  });
+
+  it("stop / stop_sequences 收敛为非空 string[]", () => {
+    expect(buildWorkersAIOptions({ stop: "END" }, msgs).stop).toEqual(["END"]);
+    expect(buildWorkersAIOptions({ stop: ["a", "", "b"] }, msgs).stop).toEqual(["a", "b"]);
+    expect(buildWorkersAIOptions({ stop_sequences: ["x"] }, msgs).stop).toEqual(["x"]);
+  });
+
+  it("tools / tool_choice 经 extra 透传", () => {
+    const tools = [{ type: "function", function: { name: "f" } }];
+    const o = buildWorkersAIOptions({}, msgs, { tools, tool_choice: "auto" });
+    expect(o.tools).toEqual(tools);
+    expect(o.tool_choice).toBe("auto");
   });
 });

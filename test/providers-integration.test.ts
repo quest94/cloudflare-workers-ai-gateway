@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from "vitest";
-import { handleRequest } from "../src/index";
-import type { Env } from "../src/env";
+import { handleRequest } from "../src/entry/index";
+import type { Env } from "../src/common/env";
 import { makeEnv } from "./helpers";
 
 // ===== Provider 分流集成测试 =====
@@ -327,12 +327,12 @@ describe("provider 分流: /v1/messages（Anthropic 入口）", () => {
     expect(data.stop_reason).toBe("end_turn");
   });
 
-  it("裸 claude-*（无 provider 前缀）走原有 Anthropic 透传（回归）", async () => {
+  it("anthropic/claude-*（无前缀写法）透传到 api.anthropic.com（回归）", async () => {
     mockUpstream(200, '{"content":[{"type":"text","text":"hi"}]}');
     const req = new Request("https://g.example.com/v1/messages", {
       method: "POST",
       headers: { "Content-Type": "application/json", "x-api-key": "sk-ant" },
-      body: JSON.stringify({ model: "claude-sonnet-4-5", max_tokens: 100, messages: [{ role: "user", content: "hi" }] }),
+      body: JSON.stringify({ model: "anthropic/claude-sonnet-4-5", max_tokens: 100, messages: [{ role: "user", content: "hi" }] }),
     });
     const resp = await handleRequest(req, env);
     expect(resp.status).toBe(200);
@@ -346,7 +346,7 @@ describe("provider 分流: /v1/messages（Anthropic 入口）", () => {
     const req = new Request("https://g.example.com/v1/messages", {
       method: "POST",
       headers: { "Content-Type": "application/json", "x-api-key": "sk-client-key" },
-      body: JSON.stringify({ model: "claude-sonnet-4-5", max_tokens: 100, messages: [{ role: "user", content: "hi" }] }),
+      body: JSON.stringify({ model: "anthropic/claude-sonnet-4-5", max_tokens: 100, messages: [{ role: "user", content: "hi" }] }),
     });
     const resp = await handleRequest(req, noKeyEnv);
     expect(resp.status).toBe(200);

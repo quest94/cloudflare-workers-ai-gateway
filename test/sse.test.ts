@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
-import { extractChunk, parseSSEChunks } from "../src/sse";
-import { errorResponse } from "../src/errors";
+import { extractChunk, parseSSEChunks } from "../src/upstream/sse";
+import { errorResponse } from "../src/common/errors";
 import { sse } from "./helpers";
 
 describe("extractChunk", () => {

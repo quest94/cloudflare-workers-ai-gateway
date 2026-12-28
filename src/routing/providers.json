@@ -2,13 +2,11 @@
   "providers": [
     {
       "prefix": "@cf",
-      "type": "workers-ai",
-      "supported_formats": ["anthropic-messages", "openai-chat"]
+      "supported_formats": ["cloudflare-workers-ai"]
     },
     {
       "prefix": "anthropic",
       "anthropicBaseUrl": "https://api.anthropic.com",
-      "model_match": "claude-*",
       "supported_formats": ["anthropic-messages"],
       "supports_classifier": true,
       "envVar": "ANTHROPIC_API_KEY"
