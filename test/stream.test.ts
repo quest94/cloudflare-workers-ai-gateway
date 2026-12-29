@@ -1,11 +1,6 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
-import {
-  accumulateToolCalls,
-  validToolCalls,
-  collectFullText,
-  streamAIAsSSE,
-  type AccumulatedToolCall,
-} from "../src/stream";
+import { collectFullText, streamAIAsSSE } from "../src/upstream/stream";
+import { accumulateToolCalls, validToolCalls, type AccumulatedToolCall } from "../src/upstream/workers-ai";
 import { sse } from "./helpers";
 
 afterEach(() => {

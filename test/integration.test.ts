@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
-import { handleRequest } from "../src/index";
-import worker from "../src/index";
+import { handleRequest } from "../src/entry/index";
+import worker from "../src/entry/index";
 import { makeEnv, jsonRequest } from "./helpers";
 
 afterEach(() => {
@@ -13,7 +13,6 @@ afterEach(() => {
 describe("handleRequest 路由与鉴权", () => {
   it("GET /health 无需鉴权返回 OK", async () => {
     const env = makeEnv([]);
-    env.ACCESS_API_KEY = "secret";
     const resp = await handleRequest(new Request("https://x/health"), env);
     expect(resp.status).toBe(200);
     expect(await resp.text()).toBe("OK");
@@ -21,7 +20,7 @@ describe("handleRequest 路由与鉴权", () => {
 
   it("OPTIONS 预检返回 CORS 头且置于鉴权之前", async () => {
     const env = makeEnv([]);
-    env.ACCESS_API_KEY = "secret";
+    env.WORKERS_AI_API_KEY = "secret";
     const resp = await handleRequest(
       new Request("https://x/v1/chat/completions", { method: "OPTIONS" }),
       env
@@ -30,24 +29,55 @@ describe("handleRequest 路由与鉴权", () => {
     expect(resp.headers.get("Access-Control-Allow-Origin")).toBe("*");
   });
 
-  it("无凭证时返回 401（OpenAI 错误格式）", async () => {
+  it("未配置 WORKERS_AI_API_KEY 时 @cf/* 路由返回 401（not configured）", async () => {
     const env = makeEnv([]);
-    env.ACCESS_API_KEY = "secret";
-    const resp = await handleRequest(new Request("https://x/v1/models"), env);
+    env.WORKERS_AI_API_KEY = undefined as unknown as string;
+    const resp = await handleRequest(
+      new Request("https://x/v1/chat/completions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model: "@cf/qwen/qwen3-30b-a3b-fp8", messages: [{ role: "user", content: "hi" }] }),
+      }),
+      env
+    );
+    expect(resp.status).toBe(401);
+    const body = await resp.json();
+    expect(body.error.message).toBe("Workers AI authentication not configured");
+  });
+
+  it("凭证错误时 @cf/* 路由返回 401（Incorrect API key）", async () => {
+    const env = makeEnv([]);
+    env.WORKERS_AI_API_KEY = "secret";
+    const resp = await handleRequest(
+      new Request("https://x/v1/chat/completions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer wrong" },
+        body: JSON.stringify({ model: "@cf/qwen/qwen3-30b-a3b-fp8", messages: [{ role: "user", content: "hi" }] }),
+      }),
+      env
+    );
     expect(resp.status).toBe(401);
     const body = await resp.json();
     expect(body.error.message).toBe("Incorrect API key");
   });
 
-  it("x-api-key 与 Bearer 均通过鉴权", async () => {
+  it("x-api-key 与 Bearer 均通过 @cf/* 路由鉴权", async () => {
     const env = makeEnv([]);
-    env.ACCESS_API_KEY = "secret";
+    env.WORKERS_AI_API_KEY = "secret";
     const viaX = await handleRequest(
-      new Request("https://x/v1/models", { headers: { "x-api-key": "secret" } }),
+      jsonRequest(
+        "/v1/chat/completions",
+        { model: "@cf/qwen/qwen3-30b-a3b-fp8", messages: [{ role: "user", content: "hi" }] },
+        { headers: { "x-api-key": "secret" } }
+      ),
       env
     );
     const viaBearer = await handleRequest(
-      new Request("https://x/v1/models", { headers: { Authorization: "Bearer secret" } }),
+      jsonRequest(
+        "/v1/chat/completions",
+        { model: "@cf/qwen/qwen3-30b-a3b-fp8", messages: [{ role: "user", content: "hi" }] },
+        { headers: { Authorization: "Bearer secret" } }
+      ),
       env
     );
     expect(viaX.status).toBe(200);
@@ -66,6 +96,56 @@ describe("handleRequest 路由与鉴权", () => {
   it("未知路径返回 404", async () => {
     const resp = await handleRequest(new Request("https://x/nope"), makeEnv([]));
     expect(resp.status).toBe(404);
+  });
+
+  it("HEAD /api/hello 返回 200（Claude Code 启动探测，静默消除日志噪音）", async () => {
+    const resp = await handleRequest(
+      new Request("https://x/api/hello", { method: "HEAD" }),
+      makeEnv([])
+    );
+    expect(resp.status).toBe(200);
+  });
+
+  it("POST /v1/messages/count_tokens 返回 input_tokens（本地估算，不调用上游）", async () => {
+    const env = makeEnv([]);
+    const resp = await handleRequest(
+      jsonRequest("/v1/messages/count_tokens", {
+        model: "fj-189/xing4.1-preview",
+        messages: [{ role: "user", content: "你好 hello" }],
+      }),
+      env
+    );
+    expect(resp.status).toBe(200);
+    const body = await resp.json();
+    expect(body.input_tokens).toBe(4); // 2 个 CJK + 5 个拉丁字符 = 2 + 1.25 = 3.25 → ceil 4
+    expect(env.AI.run).not.toHaveBeenCalled();
+  });
+
+  it("count_tokens：system 为 blocks 数组时按 text 片段计入", async () => {
+    const env = makeEnv([]);
+    const resp = await handleRequest(
+      jsonRequest("/v1/messages/count_tokens", {
+        model: "fj-189/xing4.1-preview",
+        system: [{ type: "text", text: "你好" }, { type: "text", text: "hello" }],
+        messages: [{ role: "user", content: "world" }],
+      }),
+      env
+    );
+    expect(resp.status).toBe(200);
+    const body = await resp.json();
+    // 你好(2) + hello(5*0.25=1.25) + world(5*0.25=1.25) = 4.5 → ceil 5
+    expect(body.input_tokens).toBe(5);
+    expect(env.AI.run).not.toHaveBeenCalled();
+  });
+
+  it("count_tokens：非对象 body 返回 400", async () => {
+    const env = makeEnv([]);
+    const resp = await handleRequest(
+      jsonRequest("/v1/messages/count_tokens", [1, 2]),
+      env
+    );
+    expect(resp.status).toBe(400);
+    expect(env.AI.run).not.toHaveBeenCalled();
   });
 });
 
@@ -249,7 +329,7 @@ describe("POST /v1/messages", () => {
     expect(text).toContain("event: message_stop");
   });
 
-  it("非 @cf/* 模型透传到 api.anthropic.com（原样转发 body 与头）", async () => {
+  it("anthropic/claude-* 透传到 api.anthropic.com（原样转发 body 与头）", async () => {
     const env = makeEnv([]);
     env.ANTHROPIC_API_KEY = "ak-secret";
     const upstreamFetch = vi.fn(async () =>
@@ -268,7 +348,7 @@ describe("POST /v1/messages", () => {
           "anthropic-beta": "server-side-tools-2025-01-25",
         },
         body: JSON.stringify({
-          model: "claude-sonnet-5-5",
+          model: "anthropic/claude-sonnet-5-5",
           messages: [{ role: "user", content: "hi" }],
           safeguards: [{ type: "none" }],
         }),
@@ -288,13 +368,21 @@ describe("POST /v1/messages", () => {
     expect(await called.text()).toContain("safeguards");
   });
 
-  it("claude-* 缺凭证（env 与请求头均无）→ 401", async () => {
+  it("anthropic/claude-* 缺凭证（env 与请求头均无）→ 401", async () => {
     const env = makeEnv([]);
     const resp = await handleRequest(
-      jsonRequest("/v1/messages", { model: "claude-sonnet-5-5", messages: [{ role: "user", content: "hi" }] }),
+      jsonRequest("/v1/messages", { model: "anthropic/claude-sonnet-5-5", messages: [{ role: "user", content: "hi" }] }),
       env
     );
     expect(resp.status).toBe(401);
+  });
+
+  it("裸模型名（无前缀）→ 400 列出可用前缀", async () => {
+    const resp = await handleRequest(
+      jsonRequest("/v1/messages", { model: "claude-sonnet-5-5", messages: [{ role: "user", content: "hi" }] }),
+      makeEnv([])
+    );
+    expect(resp.status).toBe(400);
   });
 
   it("缺 model 返回 Anthropic 格式 400", async () => {

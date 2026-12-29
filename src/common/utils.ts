@@ -49,7 +49,7 @@ export function safeReturn(aiResponse: any) {
   }
 }
 
-// 判断是否为"模型不存在"类错误：Workers AI 对无效 model 抛错时 message 带相关字样。
+// 判断是否为"模型不存在"类错误：上游对无效 model 抛错时 message 带相关字样。
 // 这类错误应映射为 404 而非 500，客户端（OpenAI SDK / Claude Code）的重试与报错展示更友好。
 export function isModelNotFound(e: any): boolean {
   const msg = String(e?.message ?? e).toLowerCase();

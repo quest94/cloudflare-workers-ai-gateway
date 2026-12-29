@@ -1,10 +1,10 @@
-import { safeEqual, isModelNotFound } from "./utils";
-import { MAX_BODY_BYTES } from "./constants";
-import { anthropicError, openaiError } from "./errors";
-import { MODELS_JSON } from "./models";
+import { isModelNotFound } from "../common/utils";
+import { MAX_BODY_BYTES } from "../common/constants";
+import { anthropicError, openaiError } from "../common/errors";
+import { MODELS_JSON } from "../models/models";
 import { handleChatCompletions } from "./openai";
-import { handleMessages } from "./anthropic";
-import type { Env } from "./env";
+import { handleMessages, handleCountTokens } from "./anthropic";
+import type { Env } from "../common/env";
 
 export type { Env };
 
@@ -26,6 +26,14 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
     return new Response("OK", { status: 200 });
   }
 
+  // Claude Code 启动探测：HEAD /api/hello 是连接预热探测（best-effort startup traffic），
+  // 官方文档明确允许网关直接拒绝而不影响功能；返回 200 静默消除日志噪音。
+  // 与 /health 同置于鉴权之前——探测不带凭证，配置 WORKERS_AI_API_KEY 时先鉴权会吃 401，
+  // 消音目的落空。
+  if (url.pathname === "/api/hello" && request.method === "HEAD") {
+    return new Response(null, { status: 200 });
+  }
+
   // CORS 预检处理：置于鉴权之前——浏览器预检请求不会携带凭证头，
   // 若先鉴权会把所有浏览器客户端挡在门外。
   if (request.method === "OPTIONS") {
@@ -41,21 +49,6 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
     });
   }
 
-  // 基础认证检查（如果设置了 ACCESS_API_KEY）。
-  // 同时接受 Authorization: Bearer（OpenAI 习惯）与 x-api-key（Anthropic 习惯，Claude Code 用后者）。
-  if (env.ACCESS_API_KEY) {
-    const apiKey =
-      request.headers.get("Authorization")?.replace(/^Bearer\s+/, "") ??
-      request.headers.get("x-api-key");
-    if (!apiKey || !safeEqual(apiKey, env.ACCESS_API_KEY)) {
-      // 错误格式按接口区分：/v1/messages 的客户端期待 Anthropic 错误结构
-      if (url.pathname === "/v1/messages") {
-        return anthropicError(401, "authentication_error", "Incorrect API key");
-      }
-      return openaiError(401, "invalid_request_error", "Incorrect API key");
-    }
-  }
-
   // 请求体大小上限：防恶意大 body 白耗 Worker CPU/内存。仅在声明 content-length 时拦截，
   // 缺失（chunked 无长度）时无法提前拦，属防御性兜底。
   if (request.method === "POST") {
@@ -66,6 +59,13 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
       }
       return openaiError(413, "invalid_request_error", "payload too large");
     }
+  }
+
+  // token 计数接口：Claude Code 用于精确 token 计数（/context、上下文窗口管理）。
+  // 官方文档将其列为可选端点，缺失时客户端降级为字符估算、推理功能不受影响；
+  // 实现它消除 404 噪音，且 /context 显示精确计数。有上游能力时透传上游，无则本地估算兜底。
+  if (url.pathname === "/v1/messages/count_tokens" && request.method === "POST") {
+    return handleCountTokens(request, env);
   }
 
   // 1. 模型列表接口 (OpenAI 兼容)
@@ -80,7 +80,7 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
     return handleChatCompletions(request, env);
   }
 
-  // 3. Anthropic Messages 兼容接口（按模型分流：@cf/* → Workers AI，其余 → Anthropic 透传）
+  // 3. Anthropic Messages 兼容接口（按模型分流）
   if (url.pathname === "/v1/messages" && request.method === "POST") {
     try {
       return await handleMessages(request, env);
@@ -90,7 +90,7 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
       if (isModelNotFound(e)) {
         return anthropicError(404, "not_found_error", `model: ${e?.message ?? e}`);
       }
-      // 兜底：模型不存在 / Workers AI 内部错误等，返回 Anthropic 格式错误而非裸 500
+      // 兜底：模型不存在 / 上游内部错误等，返回 Anthropic 格式错误而非裸 500
       return anthropicError(500, "api_error", String(e.message ?? e));
     }
   }

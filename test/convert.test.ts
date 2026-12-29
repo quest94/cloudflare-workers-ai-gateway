@@ -6,7 +6,7 @@ import {
   anthropicToolsToOpenAI,
   openAIToolChoiceToAnthropic,
   anthropicToolChoiceToOpenAI,
-} from "../src/convert";
+} from "../src/upstream/convert";
 
 describe("convert: openaiChatToAnthropic", () => {
   it("system 消息抽取到顶层 system", () => {
