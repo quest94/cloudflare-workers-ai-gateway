@@ -11,9 +11,9 @@
 | 目录 | 内容 | 详情 |
 |------|------|------|
 | `src/` | 源码五层：entry / routing / upstream / models / common | `src/CLAUDE.md` |
-| `scripts/` | 本地工具：`dev.ts`（无 wrangler 认证启动）、`log.ts`（轮转日志） | `scripts/CLAUDE.md` |
+| `lib/` | 本地支撑模块：`log.ts`（轮转日志，被 server.ts 引用） | `lib/CLAUDE.md` |
 | `test/` | Vitest 测试用例，按被测模块拆分 | `test/CLAUDE.md` |
-| `logs/` | `dev.ts` 日志输出（gitignore，不入库） | — |
+| `logs/` | `server.ts` 日志输出（gitignore，不入库） | — |
 
 ## 常用命令
 
@@ -26,7 +26,7 @@ npm test                   # 运行测试（vitest run）
 npm run test:watch         # 测试监听模式
 ```
 
-无 Cloudflare 认证时的本地启动：`npx tsx scripts/dev.ts`（用法与约束见 `scripts/CLAUDE.md`）。
+无 Cloudflare 认证时的 node-server 启动入口：`npx tsx server.ts`（Node HTTP server 入口，用法与约束见其文件头注释）。
 
 ## 容易踩的坑（仓库级）
 

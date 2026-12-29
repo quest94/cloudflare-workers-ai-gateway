@@ -66,7 +66,7 @@ npx wrangler secret put ANTHROPIC_API_KEY
 npm run dev
 ```
 
-> wrangler 4.x 的 `dev` 需要 Cloudflare 认证；无 token 时可用 `npx tsx scripts/dev.ts` 直接跑 `handleRequest`（仅 `@cf/*` 路由会抛错，provider 路由可用）。
+> wrangler 4.x 的 `dev` 需要 Cloudflare 认证；无 token 时可用 `npx tsx server.ts` 直接跑 `handleRequest`（Node HTTP server 启动入口，仅 `@cf/*` 路由会抛错，provider 路由可用）。
 
 #### 启动示例
 
@@ -75,23 +75,23 @@ npm run dev
 PowerShell：
 
 ```powershell
-$env:VOLCENGINE_API_KEY="你的token"; Set-ExecutionPolicy -ExecutionPolicy Bypass -Scope Process; npx tsx scripts/dev.ts
+$env:VOLCENGINE_API_KEY="你的token"; Set-ExecutionPolicy -ExecutionPolicy Bypass -Scope Process; npx tsx server.ts
 ```
 
 Bash（Git Bash / WSL）：
 
 ```bash
-export VOLCENGINE_API_KEY="你的token" && npx tsx scripts/dev.ts
+export VOLCENGINE_API_KEY="你的token" && npx tsx server.ts
 ```
 
-说明：`.dev.vars` 中的凭证会打底，`process.env` 同名键覆盖之——在启动命令里 `export` / `$env:` 注入的凭证无需写文件；`PORT` 默认 8787，可用环境变量覆盖；启动成功的日志同时写入 `logs/dev.log`（超 10MB 自动轮转，保留 5 份，`LOG_FILE` 可覆盖路径）。
+说明：`.dev.vars` 中的凭证会打底，`process.env` 同名键覆盖之——在启动命令里 `export` / `$env:` 注入的凭证无需写文件；`PORT` 默认 8787，可用环境变量覆盖；启动成功的日志同时写入 `logs/server.log`（超 10MB 自动轮转，保留 5 份，`LOG_FILE` 可覆盖路径）。
 
 #### 环境变量
 
 | 变量 | 作用 | 默认 |
 |------|------|------|
 | `PORT` | 监听端口 | `8787` |
-| `LOG_FILE` | 日志文件路径（超 10MB 轮转，保留 5 份） | `logs/dev.log` |
+| `LOG_FILE` | 日志文件路径（超 10MB 轮转，保留 5 份） | `logs/server.log` |
 | `CLOUDFLARE_API_TOKEN` | wrangler 命令所需（`npm run dev` / `npm run deploy` / `npm run cf-typegen`） | — |
 
 凭证类变量（Workers AI 鉴权与 provider 凭证）按全大写键名读入，来源 `.dev.vars` 或启动命令里注入的 `process.env`（同名覆盖）：
@@ -149,8 +149,8 @@ src/
 
 - `wrangler.jsonc` — Worker 配置（仅 `AI` 一个 binding）
 - `test/` — Vitest 测试，按模块拆分（`utils` / `stream` / `sse` / `body` / `convert` / `response` / `providers` / `integration` / `providers-integration` / `workers-ai`）
-- `scripts/dev.ts` — 无 wrangler 认证的本地启动脚本
-- `logs/` — `dev.ts` 本地启动的日志输出（超 10MB 自动轮转，已 gitignore，不入库）
+- `server.ts` — Node HTTP server 入口（绕过 wrangler 直接跑 handleRequest）
+- `logs/` — `server.ts` 的日志输出（超 10MB 自动轮转，已 gitignore，不入库）
 
 ## 与 docs/ 的协作
 
