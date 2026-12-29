@@ -2,17 +2,17 @@ import { appendFileSync, existsSync, mkdirSync, renameSync, statSync, unlinkSync
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-// 单文件超 10MB 触发轮转；保留最近 5 份（dev.log.1 .. dev.log.5）
+// 单文件超 10MB 触发轮转；保留最近 5 份（server.log.1 .. server.log.5）
 export const LOG_MAX_BYTES = 10 * 1024 * 1024;
 export const LOG_KEEP = 5;
 
-// 日志文件路径：LOG_FILE 环境变量优先，否则脚本上一级 logs/dev.log；每次调用确保父目录存在
+// 日志文件路径：LOG_FILE 环境变量优先，否则脚本上一级 logs/server.log；每次调用确保父目录存在
 // 不缓存：运行期切换 LOG_FILE 应即时生效（本地调试常按需改路径）
 export function resolveLogFile(): string {
   const fromEnv = process.env.LOG_FILE;
   const p = fromEnv
     ? fromEnv
-    : join(dirname(fileURLToPath(import.meta.url)), "..", "logs", "dev.log");
+    : join(dirname(fileURLToPath(import.meta.url)), "..", "logs", "server.log");
   mkdirSync(dirname(p), { recursive: true });
   return p;
 }

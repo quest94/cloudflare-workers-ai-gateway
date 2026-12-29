@@ -2,10 +2,10 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync, mkdirSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { resolveLogFile, rotateLogFile, logToFile, toLogLine, LOG_MAX_BYTES, LOG_KEEP } from "../scripts/log";
+import { resolveLogFile, rotateLogFile, logToFile, toLogLine, LOG_MAX_BYTES, LOG_KEEP } from "../lib/log";
 
 let dir: string;
-beforeEach(() => { dir = mkdtempSync(join(tmpdir(), "devlog-")); });
+beforeEach(() => { dir = mkdtempSync(join(tmpdir(), "serverlog-")); });
 afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
 
 describe("toLogLine", () => {
@@ -31,22 +31,22 @@ describe("rotateLogFile", () => {
     expect(() => rotateLogFile(join(dir, "nope.log"))).not.toThrow();
   });
   it("未超限时不轮转", () => {
-    const p = join(dir, "dev.log");
+    const p = join(dir, "server.log");
     writeFileSync(p, "x".repeat(100));
     rotateLogFile(p);
     expect(existsSync(p)).toBe(true);
     expect(existsSync(`${p}.1`)).toBe(false);
   });
-  it("超限时 dev.log 移为 dev.log.1（rename 不留原文件）", () => {
-    const p = join(dir, "dev.log");
+  it("超限时 server.log 移为 server.log.1（rename 不留原文件）", () => {
+    const p = join(dir, "server.log");
     writeFileSync(p, "y".repeat(LOG_MAX_BYTES + 1));
     rotateLogFile(p);
     expect(existsSync(p)).toBe(false);
     expect(existsSync(`${p}.1`)).toBe(true);
     expect(statSync(`${p}.1`).size).toBe(LOG_MAX_BYTES + 1);
   });
-  it("轮转链：触发文件超限且 dev.log.1..5 存在时最旧的被删，其余递增", () => {
-    const p = join(dir, "dev.log");
+  it("轮转链：触发文件超限且 server.log.1..5 存在时最旧的被删，其余递增", () => {
+    const p = join(dir, "server.log");
     for (let i = 1; i <= LOG_KEEP; i++) writeFileSync(`${p}.${i}`, i.toString());
     writeFileSync(p, "y".repeat(LOG_MAX_BYTES + 1));
     rotateLogFile(p);
@@ -55,8 +55,8 @@ describe("rotateLogFile", () => {
     expect(readFileSync(`${p}.4`, "utf8")).toBe("3");
     expect(readFileSync(`${p}.1`, "utf8")).toBe("y".repeat(LOG_MAX_BYTES + 1));
   });
-  it("越界删除失败（dev.log.5 为目录）时返回 false", () => {
-    const p = join(dir, "dev.log");
+  it("越界删除失败（server.log.5 为目录）时返回 false", () => {
+    const p = join(dir, "server.log");
     writeFileSync(p, "y".repeat(LOG_MAX_BYTES + 1));
     mkdirSync(`${p}.${LOG_KEEP}`); // 越界旧文件为目录 → unlink 失败
     expect(rotateLogFile(p)).toBe(false);
