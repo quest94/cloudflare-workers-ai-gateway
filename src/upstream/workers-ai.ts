@@ -1,11 +1,29 @@
 // Workers AI（cloudflare-workers-ai 格式）的专属处理：请求体转换、binding 调用封装、
 // 流式 tool_calls 累积与入口胶水。
 
-import { extractText, genId, isModelNotFound, estimateTokens } from "../common/utils";
+import { extractText, genId, isModelNotFound, estimateTokens, safeEqual } from "../common/utils";
 import { openaiError, anthropicError } from "../common/errors";
 import { collectFullText, streamAIAsSSE } from "./stream";
 import { anthropicToolsToOpenAI as convertAnthropicTools, anthropicToolChoiceToOpenAI as convertAnthropicToolChoice } from "./convert";
 import type { Env } from "../common/env";
+
+// Workers AI 分支鉴权（必鉴权，仅保护 @cf/* 路由）：同时接受 Authorization: Bearer（OpenAI 习惯）
+// 与 x-api-key（Anthropic 习惯，Claude Code 用后者）。只收凭证字符串（调用方从请求头提取），不收整个 request。
+// fail-closed：未配置 WORKERS_AI_API_KEY 或凭证不匹配都报错，无「未配置放行」通道。
+export function checkAccessAuth(
+  clientKey: string | null,
+  env: Env,
+  err: (status: number, type: string, message: string) => Response
+): Response | null {
+  if (!env.WORKERS_AI_API_KEY) {
+    return err(401, "authentication_error", "Workers AI authentication not configured");
+  }
+  if (!clientKey || !safeEqual(clientKey, env.WORKERS_AI_API_KEY)) {
+    // 错误格式由调用方按入口格式构造（/v1/messages 用 Anthropic 结构，其余 OpenAI 结构）
+    return err(401, "authentication_error", "Incorrect API key");
+  }
+  return null;
+}
 
 // ===== OpenAI chat completions → Workers AI 形态 =====
 // system 统一提到最前（Workers AI / vLLM 要求 system 是第一条），

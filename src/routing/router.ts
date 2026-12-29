@@ -1,6 +1,6 @@
 import { listPrefixes, findProviderByModel, splitModel, upstreamFormat, type Provider, type RequestFormat } from "./providers";
 import { applyClassifierFallback } from "./classifier";
-import { handleViaWorkersAI, handleMessagesViaWorkersAI } from "../upstream/workers-ai";
+import { handleViaWorkersAI, handleMessagesViaWorkersAI, checkAccessAuth } from "../upstream/workers-ai";
 import { handleHttpUpstream } from "../upstream/http-upstream";
 import type { Env } from "../common/env";
 
@@ -40,6 +40,12 @@ export async function routeToProvider(
     if (!Array.isArray(body.messages)) {
       return err(400, "invalid_request_error", "messages must be an array");
     }
+    // Workers AI 分支鉴权：只收凭证字符串，不收整个 request
+    const clientKey =
+      request.headers.get("Authorization")?.replace(/^Bearer\s+/, "") ??
+      request.headers.get("x-api-key");
+    const authError = checkAccessAuth(clientKey, env, err);
+    if (authError) return authError;
     return entryFormat === "openai-chat"
       ? handleViaWorkersAI(env, body)
       : handleMessagesViaWorkersAI(env, body);

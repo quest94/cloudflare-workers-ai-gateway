@@ -10,7 +10,7 @@
 - **格式互转**：上游格式与客户端请求格式不一致时自动双向转换（OpenAI ↔ Anthropic 请求体、上游 SSE → 前端 SSE）
 - **分类器兜底**：分类器请求命中不支持该能力的 provider 时，改写 `model` 路由到兜底目标（见 `providers.json` 顶层 `classifier.fallback`）
 - **流式 / 非流式**：两种模式均支持，流式响应包含心跳防冷启动超时
-- **API Key 鉴权**：通过环境变量配置，未配置时放行所有请求；同时接受 `Authorization: Bearer` 与 `x-api-key`
+- **Workers AI 鉴权**：`@cf/*` 路由必鉴权（fail-closed：未配置或凭证不匹配均 401），同时接受 `Authorization: Bearer` 与 `x-api-key`；第三方 provider 路由透传，鉴权由上游负责
 - **多模态降级**：`messages` 中数组形式的多模态内容自动抽取文本片段转发
 
 ## 接口
@@ -41,24 +41,24 @@
 npm install
 ```
 
-### 2. 配置鉴权（可选）
+### 2. 配置鉴权（必配）
 
 本地开发：在项目根目录创建 `.dev.vars`（已被 `.gitignore` 忽略）：
 
 ```
-ACCESS_API_KEY=your-secret-key
+WORKERS_AI_API_KEY=your-secret-key
 ANTHROPIC_API_KEY=your-anthropic-key
 ```
 
 线上环境：
 
 ```bash
-npx wrangler secret put ACCESS_API_KEY
+npx wrangler secret put WORKERS_AI_API_KEY
 npx wrangler secret put ANTHROPIC_API_KEY
 ```
 
 > **不要**将 API Key 写入 `wrangler.jsonc` 的 `vars` 字段。
-> `ACCESS_API_KEY` 为网关自身鉴权；`ANTHROPIC_API_KEY` 等 provider 凭证按 `providers.json` 的 `envVar` 命名配置 secret。
+> `WORKERS_AI_API_KEY` 为 Workers AI 鉴权；`ANTHROPIC_API_KEY` 等 provider 凭证按 `providers.json` 的 `envVar` 命名配置 secret。
 
 ### 3. 本地开发
 
@@ -67,6 +67,38 @@ npm run dev
 ```
 
 > wrangler 4.x 的 `dev` 需要 Cloudflare 认证；无 token 时可用 `npx tsx scripts/dev.ts` 直接跑 `handleRequest`（仅 `@cf/*` 路由会抛错，provider 路由可用）。
+
+#### 启动示例
+
+先进入项目目录，然后按 shell 类型执行：
+
+PowerShell：
+
+```powershell
+$env:VOLCENGINE_API_KEY="你的token"; Set-ExecutionPolicy -ExecutionPolicy Bypass -Scope Process; npx tsx scripts/dev.ts
+```
+
+Bash（Git Bash / WSL）：
+
+```bash
+export VOLCENGINE_API_KEY="你的token" && npx tsx scripts/dev.ts
+```
+
+说明：`.dev.vars` 中的凭证会打底，`process.env` 同名键覆盖之——在启动命令里 `export` / `$env:` 注入的凭证无需写文件；`PORT` 默认 8787，可用环境变量覆盖；启动成功的日志同时写入 `logs/dev.log`（超 10MB 自动轮转，保留 5 份，`LOG_FILE` 可覆盖路径）。
+
+#### 环境变量
+
+| 变量 | 作用 | 默认 |
+|------|------|------|
+| `PORT` | 监听端口 | `8787` |
+| `LOG_FILE` | 日志文件路径（超 10MB 轮转，保留 5 份） | `logs/dev.log` |
+| `CLOUDFLARE_API_TOKEN` | wrangler 命令所需（`npm run dev` / `npm run deploy` / `npm run cf-typegen`） | — |
+
+凭证类变量（Workers AI 鉴权与 provider 凭证）按全大写键名读入，来源 `.dev.vars` 或启动命令里注入的 `process.env`（同名覆盖）：
+
+- `WORKERS_AI_API_KEY` — Workers AI 鉴权（必鉴权，未配置或凭证错误均 401）
+- `ANTHROPIC_API_KEY` — Anthropic 透传统一凭证
+- `VOLCENGINE_API_KEY` 等各 provider 的 `envVar` — 对应上游凭证（清单见 `src/routing/providers.json`）
 
 ### 4. 部署
 
@@ -118,3 +150,10 @@ src/
 - `wrangler.jsonc` — Worker 配置（仅 `AI` 一个 binding）
 - `test/` — Vitest 测试，按模块拆分（`utils` / `stream` / `sse` / `body` / `convert` / `response` / `providers` / `integration` / `providers-integration` / `workers-ai`）
 - `scripts/dev.ts` — 无 wrangler 认证的本地启动脚本
+- `logs/` — `dev.ts` 本地启动的日志输出（超 10MB 自动轮转，已 gitignore，不入库）
+
+## 与 docs/ 的协作
+
+本仓库只存放代码、配置与测试；产品设计、技术设计、实现规划等设计文档统一放在 llm-gateway-docs 仓库（[GitHub](https://github.com/quest94/llm-gateway-docs)，按特性聚类存放，命名与目录约定见其 [README.md](https://github.com/quest94/llm-gateway-docs/blob/main/README.md)）。
+
+- 新增特性时在 llm-gateway-docs 仓库（[GitHub](https://github.com/quest94/llm-gateway-docs)）补产品设计 / 技术设计 / 实现规划文档（命名与目录约定见其 [README.md](https://github.com/quest94/llm-gateway-docs/blob/main/README.md)）；本仓库内不建设计文档目录。

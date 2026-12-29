@@ -1,4 +1,4 @@
-import { safeEqual, isModelNotFound } from "../common/utils";
+import { isModelNotFound } from "../common/utils";
 import { MAX_BODY_BYTES } from "../common/constants";
 import { anthropicError, openaiError } from "../common/errors";
 import { MODELS_JSON } from "../models/models";
@@ -28,7 +28,7 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
 
   // Claude Code 启动探测：HEAD /api/hello 是连接预热探测（best-effort startup traffic），
   // 官方文档明确允许网关直接拒绝而不影响功能；返回 200 静默消除日志噪音。
-  // 与 /health 同置于鉴权之前——探测不带凭证，配置 ACCESS_API_KEY 时先鉴权会吃 401，
+  // 与 /health 同置于鉴权之前——探测不带凭证，配置 WORKERS_AI_API_KEY 时先鉴权会吃 401，
   // 消音目的落空。
   if (url.pathname === "/api/hello" && request.method === "HEAD") {
     return new Response(null, { status: 200 });
@@ -47,21 +47,6 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
         "Access-Control-Max-Age": "86400",
       },
     });
-  }
-
-  // 基础认证检查（如果设置了 ACCESS_API_KEY）。
-  // 同时接受 Authorization: Bearer（OpenAI 习惯）与 x-api-key（Anthropic 习惯，Claude Code 用后者）。
-  if (env.ACCESS_API_KEY) {
-    const apiKey =
-      request.headers.get("Authorization")?.replace(/^Bearer\s+/, "") ??
-      request.headers.get("x-api-key");
-    if (!apiKey || !safeEqual(apiKey, env.ACCESS_API_KEY)) {
-      // 错误格式按接口区分：/v1/messages 的客户端期待 Anthropic 错误结构
-      if (url.pathname === "/v1/messages") {
-        return anthropicError(401, "authentication_error", "Incorrect API key");
-      }
-      return openaiError(401, "invalid_request_error", "Incorrect API key");
-    }
   }
 
   // 请求体大小上限：防恶意大 body 白耗 Worker CPU/内存。仅在声明 content-length 时拦截，

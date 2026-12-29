@@ -181,7 +181,7 @@ describe("provider 分流: /v1/chat/completions（OpenAI 入口）", () => {
     const cfEnv = makeEnv(['data: {"response":"hi"}']);
     const req = new Request("https://g.example.com/v1/chat/completions", {
       method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: "Bearer sk-x" },
+      headers: { "Content-Type": "application/json", Authorization: "Bearer secret" },
       body: JSON.stringify({ model: "@cf/zai-org/glm-4.7-flash", messages: [{ role: "user", content: "hi" }] }),
     });
     const resp = await handleRequest(req, cfEnv);
@@ -383,7 +383,7 @@ describe("回归: 原有行为不变", () => {
     const cfEnv = makeEnv(['data: {"response":"hi"}']);
     const req = new Request("https://g.example.com/v1/messages", {
       method: "POST",
-      headers: { "Content-Type": "application/json", "x-api-key": "k" },
+      headers: { "Content-Type": "application/json", "x-api-key": "secret" },
       body: JSON.stringify({
         model: "@cf/zai-org/glm-4.7-flash",
         max_tokens: 100,

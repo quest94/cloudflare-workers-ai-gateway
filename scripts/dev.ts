@@ -23,7 +23,7 @@ const candidates = [join(scriptDir, "..", ".dev.vars"), join(process.cwd(), ".de
 // 读 .dev.vars（同步，server 启动前完成）
 const env: Env = {
   AI: { run: async () => { throw new Error("AI binding not available in dev.ts"); } },
-  ACCESS_API_KEY: undefined,
+  WORKERS_AI_API_KEY: undefined,
   ANTHROPIC_API_KEY: undefined,
 };
 // 凭证加载：.dev.vars 文件打底（锚定脚本位置，不依赖 cwd；脚本目录未命中回退 cwd），
@@ -158,13 +158,13 @@ globalThis.fetch = async (input: any, init?: any) => {
 
 const s = createServer(handler);
 s.listen(PORT, () => {
-  console.log(`日志同时写入 ${resolveLogFile()}（超 10MB 轮转，保留 5 份）`);
-  console.log(`dev.ts listening on http://localhost:${PORT}`);
+  console.log(`llm-gateway 启动成功, 监听 http://localhost:${PORT}`);
+  console.log(`  日志文件: ${resolveLogFile()} (超 10MB 轮转, 保留 5 份)`);
   // 列出网关关心的凭证键（仅键名，不打印值）——兜底改写链路依赖这些键，缺失即静默降级
   try {
     const providers = JSON.parse(readFileSync(join(scriptDir, "..", "src", "routing", "providers.json"), "utf-8"));
     // providers.json 中 providers 为数组；按数组遍历取 envVar
-    const wanted = new Set(["ACCESS_API_KEY", "ANTHROPIC_API_KEY"]);
+    const wanted = new Set(["WORKERS_AI_API_KEY", "ANTHROPIC_API_KEY"]);
     for (const p of (Array.isArray(providers.providers) ? providers.providers : [])) {
       if (typeof p === "object" && p && typeof (p as any).envVar === "string") wanted.add((p as any).envVar);
     }
