@@ -152,7 +152,7 @@ src/
 - `server.ts` — Node HTTP server 入口（绕过 wrangler 直接跑 handleRequest）
 - `logs/` — `server.ts` 的日志输出（超 10MB 自动轮转，已 gitignore，不入库）
 
-## 与 docs/ 的协作
+## 与 llm-gateway-docs 仓库的协作
 
 本仓库只存放代码、配置与测试；产品设计、技术设计、实现规划等设计文档统一放在 llm-gateway-docs 仓库（[GitHub](https://github.com/quest94/llm-gateway-docs)，按特性聚类存放，命名与目录约定见其 [README.md](https://github.com/quest94/llm-gateway-docs/blob/main/README.md)）。
 
