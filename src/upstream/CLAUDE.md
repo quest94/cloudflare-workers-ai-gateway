@@ -4,7 +4,8 @@
 |------|------|
 | `http-upstream.ts` | HTTP 上游（`openai-chat` / `anthropic-messages`）处理：`resolveApiKey` 凭证链、`buildConverters` 转换器构造、`handleHttpUpstream`（URL 绑定、直转或转换后经 proxy 转发、响应按前端格式转换） |
 | `workers-ai.ts` | Workers AI 专属：请求体转换（`openaiChatToWorkersAI` / `anthropicToWorkersAI`）、`buildWorkersAIOptions`、binding 调用封装（`runWorkersAIAsOpenAI` / `runWorkersAIAsAnthropic`，usage 的 prompt_tokens 走估算）、流式 tool_calls 累积（`accumulateToolCalls` / `validToolCalls`）、两个入口的胶水（`handleViaWorkersAI` / `handleMessagesViaWorkersAI`，router 按 entryFormat 分发） |
-| `proxy.ts` | `proxyToProvider` 通用上游转发（连接超时、响应头透传白名单按 anthropicStyle 参数化；凭证头格式由调用方按 provider 支持格式决定，key 值从客户端请求取） |
+| `proxy.ts` | `proxyToProvider` 通用上游转发（超时重试、连接超时、响应头透传白名单按 anthropicStyle 参数化；凭证头格式由调用方按 provider 支持格式决定，key 值从客户端请求取） |
+| `timeout.ts` | `withUpstreamTimeout` 超时重试包装（默认 30s 起、每次重试 +10s、重试 5 次；客户端断开不重试）、`upstreamTotalTimeoutMs` 总超时计算 |
 | `convert.ts` | OpenAI ↔ Anthropic 请求体双向转换（system 抽取、tool_calls ↔ tool_use/tool_result、tools/tool_choice 互逆映射）；workers-ai.ts 的 Anthropic tools 转换复用其互逆函数 |
 | `response.ts` | 上游 SSE → 前端 SSE 两条链路（`streamAnthropicAsOpenAIChunks` / `streamOpenAIAsAnthropicEvents`）+ 非流式聚合转换（`collectUpstream` / `upstreamOpenAIAsAnthropic` / `upstreamAnthropicAsOpenAI`） |
 | `stream.ts` | `streamAIAsSSE` 流式骨架（心跳 / stall 兜底 / 异常清理）、`collectFullText` 非流式聚合 |

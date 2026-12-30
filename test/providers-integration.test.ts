@@ -1,7 +1,9 @@
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, vi, afterEach } from "vitest";
 import { handleRequest } from "../src/entry/index";
 import type { Env } from "../src/common/env";
 import { makeEnv } from "./helpers";
+
+afterEach(() => vi.unstubAllGlobals());
 
 // ===== Provider 分流集成测试 =====
 // 用 vi.stubGlobal("fetch") 模拟上游，断言路由、凭证头、body 转换与响应格式。
@@ -179,6 +181,7 @@ describe("provider 分流: /v1/chat/completions（OpenAI 入口）", () => {
 
   it("@cf/* 经 OpenAI 入口走 Workers AI 转换（Review Focus：workers-ai 双入口）", async () => {
     const cfEnv = makeEnv(['data: {"response":"hi"}']);
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("{}")));
     const req = new Request("https://g.example.com/v1/chat/completions", {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: "Bearer secret" },
@@ -381,6 +384,7 @@ describe("provider 分流: /v1/messages（Anthropic 入口）", () => {
 describe("回归: 原有行为不变", () => {
   it("@cf/* 经 Anthropic 入口走 Workers AI 转换", async () => {
     const cfEnv = makeEnv(['data: {"response":"hi"}']);
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("{}")));
     const req = new Request("https://g.example.com/v1/messages", {
       method: "POST",
       headers: { "Content-Type": "application/json", "x-api-key": "secret" },
@@ -393,5 +397,66 @@ describe("回归: 原有行为不变", () => {
     const resp = await handleRequest(req, cfEnv);
     expect(resp.status).toBe(200);
     expect((globalThis.fetch as any).mock.calls.length).toBe(0);
+  });
+});
+
+describe("proxyToProvider 超时重试接线", () => {
+  it("上游持续超时 → 重试 maxRetries 次后返回 504，报告总超时（各次窗口累加）", async () => {
+    const fetchCalls: Request[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: Request) => {
+        fetchCalls.push(input);
+        // 上游挂起：拿不到响应头（连接超时兜底不触发，整体超时先到）
+        await new Promise((r) => setTimeout(r, 200));
+        throw new TypeError("fetch failed");
+      })
+    );
+    const req = new Request("https://g.example.com/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer sk-openai",
+        "x-gateway-timeout-opts": JSON.stringify({ initialMs: 20, stepMs: 10, maxRetries: 2 }),
+      },
+      body: JSON.stringify({ model: "openai/gpt-4o", messages: [{ role: "user", content: "hi" }] }),
+    });
+    const resp = await handleRequest(req, makeGatewayEnv());
+    expect(resp.status).toBe(504);
+    const data = await resp.json();
+    // 总超时 = 3 次尝试窗口之和 20+30+40 = 90ms；重试次数 = 2
+    expect(data.error.message).toBe("Upstream timeout after 90ms (retried 2 times)");
+    expect(fetchCalls.length).toBe(3);
+    // 每次尝试重建 Request，signal 不同（超时 controller 驱动）
+    expect(fetchCalls[0].signal).not.toBe(fetchCalls[1].signal);
+    // 凭证头在每次尝试都带上
+    expect(fetchCalls[2].headers.get("Authorization")).toBe("Bearer sk-openai");
+  });
+
+  it("上游持续超时（Anthropic 入口）→ 错误体按 Anthropic 格式", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        await new Promise((r) => setTimeout(r, 200));
+        throw new TypeError("fetch failed");
+      })
+    );
+    const req = new Request("https://g.example.com/v1/messages", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-api-key": "sk-ant",
+        "x-gateway-timeout-opts": JSON.stringify({ initialMs: 20, stepMs: 10, maxRetries: 2 }),
+      },
+      body: JSON.stringify({
+        model: "anthropic/claude-x",
+        max_tokens: 100,
+        messages: [{ role: "user", content: "hi" }],
+      }),
+    });
+    const resp = await handleRequest(req, makeGatewayEnv());
+    expect(resp.status).toBe(504);
+    const data = await resp.json();
+    expect(data).toMatchObject({ type: "error", error: { type: "api_error" } });
   });
 });
