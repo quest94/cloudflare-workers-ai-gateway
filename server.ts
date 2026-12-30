@@ -1,13 +1,16 @@
 // node-server 项目启动入口：绕过 wrangler，直接用 Node HTTP server 跑 Worker 的 fetch handler。
 // 用法：npx tsx server.ts
 // 被测代码只用了 Request/Response/fetch/ReadableStream（Node 18+ 原生支持）。
+// handler 导出供 test/server.test.ts 直接 import 验证断开 abort 等行为；
+// 顶层启动逻辑（日志包装、连接池配置、监听）包在 main 模块守卫内，import 时不执行。
 import { handleRequest } from "./src/entry/index";
 import type { Env } from "./src/common/env";
 import { logToFile, resolveLogFile, toLogLine } from "./lib/log";
 import { createServer } from "node:http";
-import { readFileSync, existsSync } from "node:fs";
+import { realpathSync, readFileSync, existsSync } from "node:fs";
 import { join, dirname } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { Agent, setGlobalDispatcher } from "undici";
 
 const PORT = process.env.PORT ? Number(process.env.PORT) : 8787;
 if (!Number.isFinite(PORT)) {
@@ -41,20 +44,42 @@ for (const [k, v] of Object.entries(process.env)) {
   if (v !== undefined && /^[A-Z_]+$/.test(k)) (env as any)[k] = v;
 }
 
-const handler = async (req: any, res: any) => {
+export const handler = async (req: any, res: any) => {
   const url = new URL(req.url, `http://localhost:${PORT}`);
+  // 客户端断开 → abort 上游 fetch：res（ServerResponse）的 close 在底层连接断开时
+  // 触发，请求体读完的正常流程不会触发；writableEnded 已置位表示响应已正常写完。
+  // 用 AbortController 把断开信号透传给 Request，proxyToProvider 据此中断上游响应体消费。
+  const abortController = new AbortController();
+  res.on("close", () => {
+    if (!res.writableEnded) abortController.abort();
+  });
   // Node http 的 req.body 是流，需手动读完再构造 Request
-  const bodyText = req.method !== "GET" && req.method !== "HEAD"
-    ? await new Promise<string>((resolve) => {
+  let bodyText: string | undefined;
+  if (req.method !== "GET" && req.method !== "HEAD") {
+    try {
+      bodyText = await new Promise<string>((resolve, reject) => {
         let data = "";
         req.on("data", (c: Buffer) => (data += c.toString()));
         req.on("end", () => resolve(data));
-      })
-    : undefined;
+        req.on("error", reject);
+      });
+    } catch {
+      // 请求体流读取错误（客户端中途断开等）：handleRequest 层未拿到 Request，
+      // 无法走入口错误格式，server.ts 层兜底 400（按入口路径分流 Anthropic / OpenAI 格式）
+      const isAnthropicPath = url.pathname === "/v1/messages" || url.pathname === "/v1/messages/count_tokens";
+      const errBody = isAnthropicPath
+        ? JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "Invalid request body" } })
+        : JSON.stringify({ error: { message: "Invalid request body", type: "invalid_request_error" } });
+      res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
+      res.end(errBody);
+      return;
+    }
+  }
   const request = new Request(url, {
     method: req.method,
     headers: req.headers,
     body: bodyText,
+    signal: abortController.signal,
   });
   const response = await handleRequest(request, env);
   // 网关层错误（4xx/5xx，含 Missing API key / 未知前缀等）也打印请求与响应
@@ -140,8 +165,20 @@ globalThis.fetch = async (input: any, init?: any) => {
   return resp;
 };
 
-// 日志镜像写文件（超 10MB 轮转，保留 5 份；LOG_FILE 可覆盖路径）
-{
+// 顶层启动逻辑包在 main 模块守卫内：test/server.test.ts import handler 时
+// 不执行监听与日志包装，仅直接跑 handler
+async function main() {
+  // undici 连接池：Node Server 运行时上游 fetch 的连接复用参数显式化。
+  // 同一 origin 最多 64 条连接（默认 10），keep-alive 空闲 30s（默认 4s）后归还连接池，
+  // 高并发请求同一 provider 时减少新建 TCP/TLS 连接开销。
+  setGlobalDispatcher(new Agent({
+    connections: 64,
+    keepAliveTimeout: 30_000,
+    keepAliveMaxTimeout: 600_000,
+    pipelining: 1,
+  }));
+
+  // 日志镜像写文件（超 10MB 轮转，保留 5 份；LOG_FILE 可覆盖路径）
   const realLog = console.log;
   const realError = console.error;
   console.log = (...args: unknown[]) => {
@@ -154,23 +191,38 @@ globalThis.fetch = async (input: any, init?: any) => {
     realError(line);
     logToFile(line);
   };
+
+  const s = createServer(handler);
+  s.listen(PORT, () => {
+    console.log(`llm-gateway 启动成功, 监听 http://localhost:${PORT}`);
+    console.log(`  日志文件: ${resolveLogFile()} (超 10MB 轮转, 保留 5 份)`);
+    // 列出网关关心的凭证键（仅键名，不打印值）——兜底改写链路依赖这些键，缺失即静默降级
+    try {
+      const providers = JSON.parse(readFileSync(join(scriptDir, "src", "routing", "providers.json"), "utf-8"));
+      // providers.json 中 providers 为数组；按数组遍历取 envVar
+      const wanted = new Set(["WORKERS_AI_API_KEY", "ANTHROPIC_API_KEY"]);
+      for (const p of (Array.isArray(providers.providers) ? providers.providers : [])) {
+        if (typeof p === "object" && p && typeof (p as any).envVar === "string") wanted.add((p as any).envVar);
+      }
+      const configured = [...wanted].filter((k) => (env as any)[k]);
+      console.log(`  已配凭证: ${configured.length ? configured.join(", ") : "(none)"}`);
+    } catch (e) {
+      console.log(`  已配凭证: (providers.json 读取失败: ${String(e)})`);
+    }
+  });
 }
 
-const s = createServer(handler);
-s.listen(PORT, () => {
-  console.log(`llm-gateway 启动成功, 监听 http://localhost:${PORT}`);
-  console.log(`  日志文件: ${resolveLogFile()} (超 10MB 轮转, 保留 5 份)`);
-  // 列出网关关心的凭证键（仅键名，不打印值）——兜底改写链路依赖这些键，缺失即静默降级
+// 直接跑判定：argv[1] realpath 归一后与当前模块路径一致（兼容任意 cwd / 相对路径启动如
+// `npx tsx ../code/server.ts`）；import 场景 argv[1] 指向测试运行器或不存在，匹配失败
+function isDirectRun(): boolean {
+  if (!process.argv[1]) return false;
   try {
-    const providers = JSON.parse(readFileSync(join(scriptDir, "src", "routing", "providers.json"), "utf-8"));
-    // providers.json 中 providers 为数组；按数组遍历取 envVar
-    const wanted = new Set(["WORKERS_AI_API_KEY", "ANTHROPIC_API_KEY"]);
-    for (const p of (Array.isArray(providers.providers) ? providers.providers : [])) {
-      if (typeof p === "object" && p && typeof (p as any).envVar === "string") wanted.add((p as any).envVar);
-    }
-    const configured = [...wanted].filter((k) => (env as any)[k]);
-    console.log(`  已配凭证: ${configured.length ? configured.join(", ") : "(none)"}`);
-  } catch (e) {
-    console.log(`  已配凭证: (providers.json 读取失败: ${String(e)})`);
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
   }
-});
+}
+
+if (isDirectRun()) {
+  main();
+}
