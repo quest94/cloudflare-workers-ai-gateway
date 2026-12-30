@@ -26,7 +26,7 @@ npm test                   # 运行测试（vitest run）
 npm run test:watch         # 测试监听模式
 ```
 
-无 Cloudflare 认证时的 node-server 启动入口：`npx tsx server.ts`（Node HTTP server 入口，用法与约束见其文件头注释）。
+Node Server 启动入口：`npx tsx server.ts`（Node HTTP server 直跑 handleRequest，无需 wrangler；AI binding 不可用，`@cf/*` 路由会抛错，provider 路由可用）。
 
 ## 容易踩的坑（仓库级）
 
@@ -37,7 +37,7 @@ npm run test:watch         # 测试监听模式
 
 设计文档统一放在 llm-gateway-docs 仓库（本地工作区 `../docs/`），本仓库只存放代码、配置与测试：
 
-- 新增特性在 llm-gateway-docs 仓库补产品设计 / 技术设计 / 实现规划文档（命名与目录约定见其 [README.md](https://github.com/quest94/llm-gateway-docs/blob/main/README.md)），本仓库内不建设计文档。
+- 新增特性先写文档再动代码：在 llm-gateway-docs 仓库写产品设计 / 技术设计 / 实现规划文档（命名与目录约定见其 [README.md](https://github.com/quest94/llm-gateway-docs/blob/main/README.md)），再改本仓库代码；纯实现层改动（重构、bug 修复）不必先写文档。
 
 ## 引用约束
 
