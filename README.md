@@ -6,11 +6,10 @@
 
 - **OpenAI 兼容接口**：提供 `/v1/chat/completions` 和 `/v1/models`，前端无需改动即可切换后端
 - **Anthropic Messages 兼容接口**：提供 `/v1/messages`，按 `model` 自动分流
-- **多 Provider 路由**：模型 ID 形如 `<prefix>/<model>`（如 `anthropic/claude-sonnet-4-5`、`deepseek/deepseek-chat`、`volcengine/ark-code-latest`），按 `src/routing/providers.json` 配置路由到对应上游；`@cf/*` 即 Cloudflare Workers AI 原生后端（走 AI binding 转换，不经 HTTP 转发）
+- **多 Provider 路由**：模型 ID 形如 `<prefix>/<model>`（如 `anthropic/claude-sonnet-4-5`、`deepseek/deepseek-chat`、`volcengine/ark-code-latest`），按 `src/routing/providers.json` 配置路由到对应上游；`@cf/*` 即 Cloudflare Workers AI 原生后端
 - **格式互转**：上游格式与客户端请求格式不一致时自动双向转换（OpenAI ↔ Anthropic 请求体、上游 SSE → 前端 SSE）
-- **分类器兜底**：分类器请求命中不支持该能力的 provider 时，改写 `model` 路由到兜底目标（见 `providers.json` 顶层 `classifier.fallback`）
+- **分类器兜底**：Claude Code auto mode 的安全分类器请求自动改写到兜底 provider，详见「分类器兜底」一节
 - **流式 / 非流式**：两种模式均支持，流式响应包含心跳防冷启动超时
-- **Workers AI 鉴权**：`@cf/*` 路由必鉴权（fail-closed：未配置或凭证不匹配均 401），同时接受 `Authorization: Bearer` 与 `x-api-key`；第三方 provider 路由透传，鉴权由上游负责
 - **多模态降级**：`messages` 中数组形式的多模态内容自动抽取文本片段转发
 
 ## 接口
@@ -33,42 +32,102 @@
 
 新增 provider：在 `src/routing/providers.json` 加一项（`prefix` / `openaiBaseUrl` / `anthropicBaseUrl`（按上游格式二选一或都配）/ `supported_formats` / 可选 `envVar`、`supports_classifier`），并按前缀使用模型（如 `anthropic/claude-sonnet-4-5`）。
 
+## 分类器兜底
+
+### 背景
+
+Claude Code auto mode 的安全监控流程会向 Messages API 发分类器请求。当安全监控在本机运行时，分类器请求的 system prompt 含特定字符，部分 provider 的 WAF 会拦截这些字符导致分类器请求持续报错，auto mode 安全流程无法完成。
+
+网关为此增加 `supports_classifier` 配置：当请求路由到的 provider 不支持分类器（`supports_classifier: false`）时，把分类器请求改写到兜底 provider，绕过 WAF 拦截，让 auto mode 在自建/替代后端上继续可用。
+
+### 请求识别
+
+分类器请求按三信号任一命中即判定（客户端版本差异或本机分类器 fallback 可能只发其一）：
+
+- `anthropic-beta` 头含 `dangerous-tool-use-2026-09-03`
+- body 含 `safeguards` 数组
+- system prompt（顶层 `system` 或 messages 内 system 消息，兼容 string 与 blocks 数组）含安全监控特征文本
+
+### 改写规则
+
+- 改写 `model` 为兜底目标（`providers.json` 顶层 `classifier.fallback`），请求 body 与 `anthropic-beta` 头原样透传——分类器协议要求 beta 头与 safeguards 成对转发给上游，网关只换路由、不动内容
+- 兜底凭证从网关侧环境解析（`envVar` 或前缀推导大写名），不取客户端请求头——前端凭证与原 provider 绑定，发给兜底 provider 语义已失效
+- 兜底改写只发生一次：兜底 provider 自身的 `supports_classifier` 不再参与判定，不会循环改写
+- 兜底 provider 未配置、解析不到凭证或无法服务本次入口格式（baseUrl 可解析）时，分类器请求原样透传给原 provider 并告警（改写后必 400 时不硬改）
+
+### 降级操作
+
+当 Claude Code auto mode 分类器请求持续报错时：
+
+1. 在 `providers.json` 把会报错的 provider 标记为 `supports_classifier: false`
+2. 在顶层 `classifier.fallback` 配置一个不会报错的 provider 与模型名
+
+配置示例（把 `fj-189` 标记为不支持分类器，兜底到 `volcengine`）：
+
+```json
+{
+  "classifier": {
+    "fallback": { "provider": "volcengine", "model": "ark-code-latest" }
+  }
+}
+```
+
+分类器请求自动改写到兜底 provider，普通请求不受影响。
+
 ## 快速开始
 
-### 1. 安装依赖
+网关有两种启动方式，按部署形态二选一：Cloudflare Workers（`wrangler dev` / `wrangler deploy`）与 Node Server（`server.ts` 直接跑）。两者共用同一份 `handleRequest` 处理逻辑。
+
+### Cloudflare Workers 启动方式
+
+部署到 Cloudflare Workers（`wrangler dev` / `wrangler deploy`）。
+
+#### 1. 安装依赖
 
 ```bash
 npm install
 ```
 
-### 2. 配置鉴权（必配）
+#### 2. 配置凭证
 
-本地开发：在项目根目录创建 `.dev.vars`（已被 `.gitignore` 忽略）：
-
-```
-WORKERS_AI_API_KEY=your-secret-key
-ANTHROPIC_API_KEY=your-anthropic-key
-```
-
-线上环境：
+Workers AI（`@cf/*`）路由需配置 `WORKERS_AI_API_KEY`：
 
 ```bash
 npx wrangler secret put WORKERS_AI_API_KEY
+```
+
+其他 provider 按 `src/routing/providers.json` 中各 provider 的 `envVar` 配置 secret（如 `ANTHROPIC_API_KEY`、`VOLCENGINE_API_KEY`）：
+
+```bash
 npx wrangler secret put ANTHROPIC_API_KEY
+npx wrangler secret put VOLCENGINE_API_KEY
 ```
 
 > **不要**将 API Key 写入 `wrangler.jsonc` 的 `vars` 字段。
-> `WORKERS_AI_API_KEY` 为 Workers AI 鉴权；`ANTHROPIC_API_KEY` 等 provider 凭证按 `providers.json` 的 `envVar` 命名配置 secret。
 
-### 3. 本地开发
+#### 3. 本地开发
 
 ```bash
 npm run dev
 ```
 
-> wrangler 4.x 的 `dev` 需要 Cloudflare 认证；无 token 时可用 `npx tsx server.ts` 直接跑 `handleRequest`（Node HTTP server 启动入口，仅 `@cf/*` 路由会抛错，provider 路由可用）。
+> wrangler 4.x 的 `dev` 需要 Cloudflare 认证（`CLOUDFLARE_API_TOKEN`）。
 
-#### 启动示例
+#### 4. 部署
+
+```bash
+npm run deploy
+```
+
+### Node Server 启动方式
+
+用 Node HTTP server 直接跑 `handleRequest`（`server.ts`），无需 wrangler。本方式下 AI binding 不可用，`@cf/*` 路由会抛错，provider 路由可用。
+
+#### 1. 配置凭证
+
+凭证来源：`.dev.vars` 文件打底（项目根目录，已被 `.gitignore` 忽略），`process.env` 同名键覆盖——启动命令里 `export` / `$env:` 注入的凭证无需写文件。全部按全大写键名读入，清单见 `src/routing/providers.json` 各 provider 的 `envVar`（如 `ANTHROPIC_API_KEY`、`VOLCENGINE_API_KEY`）。
+
+#### 2. 启动
 
 先进入项目目录，然后按 shell 类型执行：
 
@@ -84,7 +143,7 @@ Bash（Git Bash / WSL）：
 export VOLCENGINE_API_KEY="你的token" && npx tsx server.ts
 ```
 
-说明：`.dev.vars` 中的凭证会打底，`process.env` 同名键覆盖之——在启动命令里 `export` / `$env:` 注入的凭证无需写文件；`PORT` 默认 8787，可用环境变量覆盖；启动成功的日志同时写入 `logs/server.log`（超 10MB 自动轮转，保留 5 份，`LOG_FILE` 可覆盖路径）。
+启动成功日志同时写入 `logs/server.log`（超 10MB 自动轮转，保留 5 份，`LOG_FILE` 可覆盖路径）。
 
 #### 环境变量
 
@@ -92,19 +151,6 @@ export VOLCENGINE_API_KEY="你的token" && npx tsx server.ts
 |------|------|------|
 | `PORT` | 监听端口 | `8787` |
 | `LOG_FILE` | 日志文件路径（超 10MB 轮转，保留 5 份） | `logs/server.log` |
-| `CLOUDFLARE_API_TOKEN` | wrangler 命令所需（`npm run dev` / `npm run deploy` / `npm run cf-typegen`） | — |
-
-凭证类变量（Workers AI 鉴权与 provider 凭证）按全大写键名读入，来源 `.dev.vars` 或启动命令里注入的 `process.env`（同名覆盖）：
-
-- `WORKERS_AI_API_KEY` — Workers AI 鉴权（必鉴权，未配置或凭证错误均 401）
-- `ANTHROPIC_API_KEY` — Anthropic 透传统一凭证
-- `VOLCENGINE_API_KEY` 等各 provider 的 `envVar` — 对应上游凭证（清单见 `src/routing/providers.json`）
-
-### 4. 部署
-
-```bash
-npm run deploy
-```
 
 ## 其他命令
 
@@ -126,7 +172,7 @@ src/
 │   ├── providers.json  # 多 Provider 配置（前缀 / baseUrl / 支持格式 / 分类器兜底）
 │   ├── providers.ts    # splitModel / findProviderByModel（纯前缀路由）/ upstreamFormat
 │   ├── router.ts       # routeToProvider（纯前缀路由与分类器兜底，按格式分发）
-│   └── classifier.ts   # isClassifierRequest（分类器请求三信号判定）
+│   └── classifier.ts   # isClassifierRequest（三信号判定）+ applyClassifierFallback（兜底改写）
 ├── upstream/       # 上游处理
 │   ├── http-upstream.ts # HTTP 上游处理（凭证链、URL 绑定、直转/转换转发、响应格式转换）
 │   ├── workers-ai.ts    # cloudflare-workers-ai 格式专属：请求体转换、binding 封装、tool_calls 累积、两个入口的胶水
@@ -148,12 +194,12 @@ src/
 ```
 
 - `wrangler.jsonc` — Worker 配置（仅 `AI` 一个 binding）
-- `test/` — Vitest 测试，按模块拆分（`utils` / `stream` / `sse` / `body` / `convert` / `response` / `providers` / `integration` / `providers-integration` / `workers-ai`）
 - `server.ts` — Node HTTP server 入口（绕过 wrangler 直接跑 handleRequest）
+- `test/` — Vitest 测试，按模块拆分（`utils` / `stream` / `sse` / `body` / `convert` / `response` / `providers` / `integration` / `providers-integration` / `workers-ai`）
 - `logs/` — `server.ts` 的日志输出（超 10MB 自动轮转，已 gitignore，不入库）
 
 ## 与 llm-gateway-docs 仓库的协作
 
-本仓库只存放代码、配置与测试；产品设计、技术设计、实现规划等设计文档统一放在 llm-gateway-docs 仓库（[GitHub](https://github.com/quest94/llm-gateway-docs)，按特性聚类存放，命名与目录约定见其 [README.md](https://github.com/quest94/llm-gateway-docs/blob/main/README.md)）。
+本仓库只存放代码、配置与测试，不建设计文档目录；产品设计、技术设计、实现规划等设计文档统一放在 llm-gateway-docs 仓库（[GitHub](https://github.com/quest94/llm-gateway-docs)）。
 
-- 新增特性时在 llm-gateway-docs 仓库（[GitHub](https://github.com/quest94/llm-gateway-docs)）补产品设计 / 技术设计 / 实现规划文档（命名与目录约定见其 [README.md](https://github.com/quest94/llm-gateway-docs/blob/main/README.md)）；本仓库内不建设计文档目录。
+- 新增特性先写文档：在 llm-gateway-docs 仓库（[GitHub](https://github.com/quest94/llm-gateway-docs)）写产品设计 / 技术设计 / 实现规划文档，再动本仓库代码（命名与目录约定见其 [README.md](https://github.com/quest94/llm-gateway-docs/blob/main/README.md)）。
