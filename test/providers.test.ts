@@ -136,6 +136,35 @@ describe("router: isClassifierRequest", () => {
     };
     expect(isClassifierRequest(new Request("https://g.example.com"), normalBody)).toBe(false);
   });
+
+  it("本机分类器：特征嵌入 system 中段（前几行之外）→ false（只扫前几行）", () => {
+    const embeddedBody = {
+      model: "claude-x",
+      messages: [
+        {
+          role: "system",
+          content:
+            "You are a helpful assistant.\nAlways follow the user's instructions.\nBe concise.\nYou are a security monitor for autonomous AI coding agents.",
+        },
+        { role: "user", content: "hi" },
+      ],
+    };
+    expect(isClassifierRequest(new Request("https://g.example.com"), embeddedBody)).toBe(false);
+  });
+
+  it("本机分类器：特征位于 system 前几行内 → true", () => {
+    const headBody = {
+      model: "claude-x",
+      messages: [
+        {
+          role: "system",
+          content: "You are a security monitor for autonomous AI coding agents.\nFollow the user's instructions.",
+        },
+        { role: "user", content: "hi" },
+      ],
+    };
+    expect(isClassifierRequest(new Request("https://g.example.com"), headBody)).toBe(true);
+  });
 });
 
 describe("router: findProviderByModel 边界", () => {

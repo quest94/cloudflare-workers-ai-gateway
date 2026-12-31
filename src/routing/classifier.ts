@@ -9,30 +9,28 @@ import type { Env } from "../common/env";
 
 const CLASSIFIER_BETA = "dangerous-tool-use-2026-09-03";
 const CLASSIFIER_PROMPT = "You are a security monitor for autonomous AI coding agents";
+// 本机分类器判定只扫 system prompt 前几行，不做全提示词匹配（长 system prompt 中段
+// 嵌入该文本会造成误判）；特征本身位于 system 首行，留少量余量。
+const SYSTEM_SCAN_LINES = 3;
 
 export function isClassifierRequest(request: Request, body: any): boolean {
   const beta = request.headers.get("anthropic-beta") ?? "";
   if (beta.split(",").map((s) => s.trim()).includes(CLASSIFIER_BETA)) return true;
   if (Array.isArray(body?.safeguards)) return true;
-  // 本机分类器 fallback：system prompt 含安全监控特征（顶层 system 或 messages 内 system 消息，
-  // content 兼容 string 与 blocks 数组）即判定。
-  const sysTextOf = (c: any): string => {
-    if (typeof c === "string") return c;
-    if (Array.isArray(c)) {
-      return c
-        .filter((b: any) => b?.type === "text" && typeof b.text === "string")
-        .map((b: any) => b.text)
-        .join("");
-    }
-    return "";
+  // 本机分类器 fallback：system prompt 开头几行含安全监控特征（顶层 system 或 messages 内
+  // system 消息，content 兼容 string 与 blocks 数组）即判定；只扫前几行，不对全提示词匹配。
+  const textOfBlock = (b: any): string => (b?.type === "text" && typeof b.text === "string" ? b.text : "");
+  const classifierInHead = (content: any): boolean => {
+    const fullText = typeof content === "string" ? content : Array.isArray(content) ? content.map(textOfBlock).join("") : "";
+    return fullText.split("\n").slice(0, SYSTEM_SCAN_LINES).join("\n").includes(CLASSIFIER_PROMPT);
   };
   if (typeof body?.system === "string" || Array.isArray(body?.system)) {
-    if (sysTextOf(body.system).includes(CLASSIFIER_PROMPT)) return true;
+    if (classifierInHead(body.system)) return true;
   }
   const messages = Array.isArray(body?.messages) ? body.messages : [];
   for (const msg of messages) {
     if (msg?.role !== "system") continue;
-    if (sysTextOf(msg.content).includes(CLASSIFIER_PROMPT)) return true;
+    if (classifierInHead(msg.content)) return true;
   }
   return false;
 }
