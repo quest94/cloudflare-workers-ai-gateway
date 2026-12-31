@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { createServer, request as httpRequest } from "node:http";
 import { EventEmitter } from "node:events";
-import { handler } from "../server";
+import { handler, fetchWithUpstreamLog } from "../server";
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -172,5 +172,137 @@ describe("server.ts handler", () => {
     const endBody = JSON.parse(String((res as any).endBody));
     expect(endBody.error.type).toBe("invalid_request_error");
     expect(endBody.error.message).toBe("Invalid request body");
+  });
+});
+
+describe("server.ts 网关错误日志脱敏", () => {
+  it("≥400 响应的日志中凭证头只展示存在性，值不落日志", async () => {
+    const upstreamFetch = vi.fn(async () => new Response("{}", { status: 401 }));
+    vi.stubGlobal("fetch", upstreamFetch);
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    const { port, close } = await startServer();
+    try {
+      await httpPost(port, "/v1/chat/completions", JSON.stringify({ model: "openai/gpt-4o" }), {
+        authorization: "Bearer sk-secret-value",
+        "x-api-key": "sk-another-secret",
+      });
+    } finally {
+      await close();
+    }
+    const lines = logSpy.mock.calls.flatMap((c) => c.map(String)).join("\n");
+    expect(lines).toContain("[网关错误]");
+    expect(lines).toContain('"authorization":"***"');
+    expect(lines).toContain('"x-api-key":"***"');
+    // 凭证值不出现在任何日志行
+    expect(lines).not.toContain("sk-secret-value");
+    expect(lines).not.toContain("sk-another-secret");
+  });
+});
+
+describe("server.ts 上游失败日志脱敏（fetchWithUpstreamLog）", () => {
+  // [上游失败] 分支在 server 直跑时由 main() 装配 globalThis.fetch 包装；
+  // 单测 import handler 不进 main()，故直接驱动 fetchWithUpstreamLog（realFetch 传桩）
+  // （mock 恢复由文件顶层 afterEach 的 vi.restoreAllMocks 统一处理）
+
+  it("上游非 2xx → 打印 [上游失败]，请求头凭证值替换为 ***", async () => {
+    const realFetch = vi.fn(async () => new Response('{"error":{"message":"upstream boom"}}', { status: 500 }));
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    const req = new Request("https://api.example.com/v1/chat/completions", {
+      method: "POST",
+      headers: { authorization: "Bearer sk-upstream-secret", "content-type": "application/json" },
+      body: '{"model":"x"}',
+    });
+    const resp = await fetchWithUpstreamLog(realFetch, req);
+    expect(resp.status).toBe(500);
+    const lines = logSpy.mock.calls.flatMap((c) => c.map(String)).join("\n");
+    expect(lines).toContain("[上游失败] 500");
+    expect(lines).toContain('"authorization":"***"');
+    expect(lines).not.toContain("sk-upstream-secret");
+  });
+
+  it("上游 200 但 body 是 error JSON → 同样打印（部分 provider 以 200 返回错误）", async () => {
+    const realFetch = vi.fn(async () => new Response('{"error":{"message":"bad"}}', { status: 200 }));
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    const req = new Request("https://api.example.com/v1/chat/completions", {
+      method: "POST",
+      headers: { "x-api-key": "sk-another-secret" },
+      body: "{}",
+    });
+    const resp = await fetchWithUpstreamLog(realFetch, req);
+    expect(resp.status).toBe(200);
+    const lines = logSpy.mock.calls.flatMap((c) => c.map(String)).join("\n");
+    expect(lines).toContain("[上游失败] 200");
+    expect(lines).toContain('"x-api-key":"***"');
+    expect(lines).not.toContain("sk-another-secret");
+  });
+
+  it("上游 200 且 body 非 error → 不打印日志", async () => {
+    const realFetch = vi.fn(async () => new Response('{"id":"x"}', { status: 200 }));
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    const req = new Request("https://api.example.com/v1/chat/completions", {
+      method: "POST",
+      headers: { authorization: "Bearer sk-ok" },
+      body: "{}",
+    });
+    await fetchWithUpstreamLog(realFetch, req);
+    const lines = logSpy.mock.calls.flatMap((c) => c.map(String)).join("\n");
+    expect(lines).not.toContain("[上游失败]");
+  });
+
+  it("上游 200 且 body 为 {error: 无引号文本（非 JSON 形态）→ 不打印日志", async () => {
+    const realFetch = vi.fn(async () => new Response("{error: boom}", { status: 200 }));
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    const req = new Request("https://api.example.com/v1/chat/completions", {
+      method: "POST",
+      headers: { authorization: "Bearer sk-ok" },
+      body: "{}",
+    });
+    await fetchWithUpstreamLog(realFetch, req);
+    const lines = logSpy.mock.calls.flatMap((c) => c.map(String)).join("\n");
+    expect(lines).not.toContain("[上游失败]");
+  });
+
+  it("上游 200 且 body 为 {\"error\": \"boom\"}（引号形态）→ 打印 [上游失败]", async () => {
+    const realFetch = vi.fn(async () => new Response('{"error": "boom"}', { status: 200 }));
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    const req = new Request("https://api.example.com/v1/chat/completions", {
+      method: "POST",
+      headers: { authorization: "Bearer sk-ok" },
+      body: "{}",
+    });
+    await fetchWithUpstreamLog(realFetch, req);
+    const lines = logSpy.mock.calls.flatMap((c) => c.map(String)).join("\n");
+    expect(lines).toContain("[上游失败]");
+  });
+
+  it("上游 200 且 body 为 { \"error\": \"boom\"}（带空格引号形态）→ 打印 [上游失败]", async () => {
+    const realFetch = vi.fn(async () => new Response('{ "error": "boom" }', { status: 200 }));
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    const req = new Request("https://api.example.com/v1/chat/completions", {
+      method: "POST",
+      headers: { authorization: "Bearer sk-ok" },
+      body: "{}",
+    });
+    await fetchWithUpstreamLog(realFetch, req);
+    const lines = logSpy.mock.calls.flatMap((c) => c.map(String)).join("\n");
+    expect(lines).toContain("[上游失败]");
+  });
+
+  it("流式响应不嗅探错误体（content-type 为 text/event-stream 时不打印）", async () => {
+    const realFetch = vi.fn(async () =>
+      new Response(new ReadableStream({ start(c) { c.enqueue("data: {}\n\n"); c.close(); } }), {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      })
+    );
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    const req = new Request("https://api.example.com/v1/chat/completions", {
+      method: "POST",
+      headers: { authorization: "Bearer sk-stream" },
+      body: "{}",
+    });
+    await fetchWithUpstreamLog(realFetch, req);
+    const lines = logSpy.mock.calls.flatMap((c) => c.map(String)).join("\n");
+    expect(lines).not.toContain("[上游失败]");
   });
 });

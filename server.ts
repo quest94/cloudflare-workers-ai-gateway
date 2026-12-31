@@ -5,7 +5,7 @@
 // 顶层启动逻辑（日志包装、连接池配置、监听）包在 main 模块守卫内，import 时不执行。
 import { handleRequest } from "./src/entry/index";
 import type { Env } from "./src/common/env";
-import { logToFile, resolveLogFile, toLogLine } from "./lib/log";
+import { credentialHeadersOnly, logToFile, redactCredentialHeaders, resolveLogFile, toLogLine } from "./lib/log";
 import { createServer } from "node:http";
 import { realpathSync, readFileSync, existsSync } from "node:fs";
 import { join, dirname } from "node:path";
@@ -86,10 +86,7 @@ export const handler = async (req: any, res: any) => {
   if (response.status >= 400) {
     try {
       const bodyObj = bodyText ? JSON.parse(bodyText) : {};
-      const authHeaders = {
-        authorization: req.headers.authorization ? "Bearer ***" : undefined,
-        "x-api-key": req.headers["x-api-key"] ? "***" : undefined,
-      };
+      const authHeaders = credentialHeadersOnly(req.headers);
       const respBody = await response.clone().text().catch(() => "(unreadable)");
       console.log(`\n[网关错误] ${response.status}`);
       console.log(`  入口: ${req.method} ${url.pathname}`);
@@ -134,8 +131,8 @@ export const handler = async (req: any, res: any) => {
 
 // 上游请求失败时打印请求与响应（仅本地调试，不进生产代码）
 // 日志块整体 try/catch：读流/clone 失败只丢日志，绝不影响转发
-const realFetch = globalThis.fetch;
-globalThis.fetch = async (input: any, init?: any) => {
+// realFetch 由调用方注入：main() 装配时绑真实 fetch，单测直接传桩驱动本函数
+export async function fetchWithUpstreamLog(realFetchImpl: typeof fetch, input: any, init?: any): Promise<Response> {
   // body 必须在真实 fetch 消费前抓取：之后 clone 会抛 undici 的 TypeError: unusable
   let reqBodyText = "(none)";
   if (input instanceof Request) {
@@ -143,15 +140,21 @@ globalThis.fetch = async (input: any, init?: any) => {
   } else if (typeof init?.body === "string") {
     reqBodyText = init.body;
   }
-  const resp = await realFetch(input, init);
+  const resp = await realFetchImpl(input, init);
   // 流式响应（text/event-stream）不嗅探错误体：clone().text() 会缓冲整条流，破坏流式转发
   const isStream = resp.headers.get("content-type")?.includes("text/event-stream") ?? false;
   // !resp.ok 之外，200 但 body 是 {"error":...} 的上游也要打印（部分 provider 以 200 返回错误）
-  const looksLikeError = !isStream && resp.ok && /^\s*["']?error["']?\s*:/.test(await resp.clone().text().catch(() => ""));
+  // 允许 { 前缀：标准 JSON body 以 { 开头，否则本分支永不命中；
+  // 收紧口径：{ 出现时必须紧跟引号或空白+引号（{"error": / { "error":），
+  // {error: / { error: 等无引号形态不命中，避免纯文本错误页误判
+  const looksLikeError = !isStream && resp.ok && /^\s*(\{\s*["']error["']?\s*:|["']?error["']?\s*:)/.test(await resp.clone().text().catch(() => ""));
   if (!resp.ok || looksLikeError) {
     try {
       const reqUrl = input instanceof Request ? input.url : String(input);
-      const reqHeaders = input instanceof Request ? Object.fromEntries(input.headers) : init?.headers ?? {};
+      // 归一化（Headers 实例 / string[][] / 普通对象）由 redactCredentialHeaders 内部处理
+      const reqHeaders = redactCredentialHeaders(
+        input instanceof Request ? input.headers : init?.headers ?? {}
+      );
       const respBody = await resp.clone().text().catch(() => "(unreadable)");
       console.log(`\n[上游失败] ${resp.status} ${resp.statusText}`);
       console.log(`  请求: ${reqUrl}`);
@@ -163,7 +166,7 @@ globalThis.fetch = async (input: any, init?: any) => {
     }
   }
   return resp;
-};
+}
 
 // 顶层启动逻辑包在 main 模块守卫内：test/server.test.ts import handler 时
 // 不执行监听与日志包装，仅直接跑 handler
