@@ -35,8 +35,8 @@ export function isClassifierRequest(request: Request, body: any): boolean {
   return false;
 }
 
-// 分类器兜底改写：请求是分类器请求、目标 provider 不支持分类器、兜底已配置时，
-// 把解析结果改写为兜底 provider/model；不满足条件返回 null（不改写，保持原 provider 转发）。
+// 分类器兜底改写：请求是分类器请求、目标 provider 禁止分类器（bans_classifier 为 true）、
+// 兜底已配置时，把解析结果改写为兜底 provider/model；不满足条件返回 null（不改写，保持原 provider 转发）。
 // 返回值携带兜底凭证（env 链解析，不含客户端请求头回退——前端凭证与原 provider 绑定，
 // 发给兜底 provider 语义已失效）。改写前提：兜底 provider 显式配了 envVar 且能服务
 // 本次入口格式（baseUrl 可解析）——否则改写后必 400，保持原 provider 转发。
@@ -49,7 +49,7 @@ export function applyClassifierFallback(
 ): { provider: Provider; upstreamModel: string; apiKey?: string } | null {
   if (
     !isClassifierRequest(request, body) ||
-    resolved.provider.supports_classifier !== false ||
+    !resolved.provider.bans_classifier ||
     !CLASSIFIER_CONFIG.fallback
   ) {
     return null;

@@ -27,7 +27,7 @@ src/
 
 - **OpenAI 兼容**（`/v1/chat/completions`、`/v1/models`）：`@cf/*` 走 Workers AI 转换；带 provider 前缀走 `routeToProvider`（先定上游格式：入口格式受支持则直转，否则转另一种受支持格式后转发）。
 - **Anthropic Messages 兼容**（`/v1/messages`）：`@cf/*` 走 Workers AI 转换；provider 前缀按 `supported_formats` 直转或转换；无斜杠的裸模型名 → 400（所有路由必须带 `<prefix>/` 前缀）。透传分支原样转发请求 body 与 `anthropic-beta` 头，使 Claude Code auto mode 的 server-side classifier 检查可生效（见 [auto-mode-classifier-billing](https://code.claude.com/docs/en/auto-mode-classifier-billing)）。
-- **分类器兜底**：分类器请求（`anthropic-beta` 含 `dangerous-tool-use-2026-09-03`、`body` 含 `safeguards`、或 system prompt 含本机分类器安全监控特征——任一信号即判定）命中 `supports_classifier: false` 的 provider 且配置了 `classifier.fallback` 时，改写 `model` 为兜底目标（兜底 provider 必须显式配 `envVar` 与可服务入口格式的 baseUrl 才改写，凭证排除客户端请求头回退；落空原样透传原 provider 并告警）。
+- **分类器兜底**：分类器请求（`anthropic-beta` 含 `dangerous-tool-use-2026-09-03`、`body` 含 `safeguards`、或 system prompt 含本机分类器安全监控特征——任一信号即判定）命中 `bans_classifier: true` 的 provider 且配置了 `classifier.fallback` 时，改写 `model` 为兜底目标（兜底 provider 必须显式配 `envVar` 与可服务入口格式的 baseUrl 才改写，凭证排除客户端请求头回退；落空原样透传原 provider 并告警）。
 - **凭证策略**：网关不持有上游 key，普通路由按 `provider.envVar` → 前缀推导大写名 → 客户端请求头三级取；前缀未配置 → 400 列出可用前缀。
 
 ## 请求处理架构（src/entry/index.ts）

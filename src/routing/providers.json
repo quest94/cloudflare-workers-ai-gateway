@@ -8,7 +8,6 @@
       "prefix": "anthropic",
       "anthropicBaseUrl": "https://api.anthropic.com",
       "supported_formats": ["anthropic-messages"],
-      "supports_classifier": true,
       "envVar": "ANTHROPIC_API_KEY"
     },
     {
@@ -26,7 +25,7 @@
       "prefix": "fj-189",
       "openaiBaseUrl": "https://api-ai.fj.189.cn:9443/ai",
       "supported_formats": ["openai-chat"],
-      "supports_classifier": false
+      "bans_classifier": true
     },
     {
       "prefix": "volcengine",

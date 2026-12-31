@@ -1,7 +1,7 @@
 import { describe, it, expect } from "vitest";
 import { findProvider, listPrefixes, findProviderByModel, splitModel, CLASSIFIER_CONFIG } from "../src/routing/providers";
 import { resolveApiKey } from "../src/upstream/http-upstream";
-import { isClassifierRequest } from "../src/routing/classifier";
+import { isClassifierRequest, applyClassifierFallback } from "../src/routing/classifier";
 
 describe("providers", () => {
   it("findProvider 命中已配置前缀", () => {
@@ -55,6 +55,49 @@ describe("providers: findProviderByModel", () => {
 describe("providers: CLASSIFIER_CONFIG", () => {
   it("fallback 指向 teleai/Xing4.1-Preview", () => {
     expect(CLASSIFIER_CONFIG.fallback).toEqual({ provider: "teleai", model: "Xing4.1-Preview" });
+  });
+});
+
+describe("router: applyClassifierFallback 门控（bans_classifier）", () => {
+  const classifierReq = new Request("https://g.example.com/v1/messages", {
+    headers: { "anthropic-beta": "dangerous-tool-use-2026-09-03" },
+  });
+  const classifierBody = { model: "claude-x", safeguards: [{ type: "none" }] };
+  const resolvedOf = (extra: Record<string, unknown> = {}) =>
+    ({ provider: { prefix: "test", openaiBaseUrl: "https://up.example.com", supported_formats: ["openai-chat"], ...extra } as any, upstreamModel: "m" });
+  const envWithTeleai = { TELEAI_API_KEY: "tele-key" } as any;
+
+  it("分类器请求 + provider bans_classifier: true + 兜底可解析 → 改写为兜底 teleai/Xing4.1-Preview", () => {
+    const r = applyClassifierFallback(
+      classifierReq,
+      envWithTeleai,
+      classifierBody,
+      resolvedOf({ bans_classifier: true }),
+      "openai-chat"
+    );
+    expect(r).toMatchObject({ provider: expect.objectContaining({ prefix: "teleai" }), upstreamModel: "Xing4.1-Preview", apiKey: "tele-key" });
+  });
+
+  it("分类器请求 + provider 未设 bans_classifier（默认允许）→ 不改写，原样透传", () => {
+    const r = applyClassifierFallback(
+      classifierReq,
+      envWithTeleai,
+      classifierBody,
+      resolvedOf(),
+      "openai-chat"
+    );
+    expect(r).toBeNull();
+  });
+
+  it("非分类器请求 + provider bans_classifier: true → 不改写", () => {
+    const r = applyClassifierFallback(
+      new Request("https://g.example.com"),
+      envWithTeleai,
+      { model: "claude-x" },
+      resolvedOf({ bans_classifier: true }),
+      "openai-chat"
+    );
+    expect(r).toBeNull();
   });
 });
 

@@ -14,8 +14,8 @@ export interface Provider {
   // 上游支持的格式：cloudflare-workers-ai 为 binding 原生格式（不经 HTTP 代理）；
   // openai-chat / anthropic-messages 走 proxyToProvider 转发
   supported_formats: RequestFormat[];
-  // 是否支持 Claude Code 分类器检查请求；默认 true，仅不支持的 provider 显式 false
-  supports_classifier?: boolean;
+  // 是否禁止 Claude Code 分类器检查请求（上游拦截分类器请求）；默认 false，仅显式 true 的 provider 禁止
+  bans_classifier?: boolean;
   // 凭证环境变量名；缺省按前缀推导大写名，再缺省回退客户端请求头
   envVar?: string;
 }

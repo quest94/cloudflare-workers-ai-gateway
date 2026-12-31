@@ -28,9 +28,9 @@
 
 - **第三方 provider**：按 `supported_formats` 直转或转换后经 `proxyToProvider` 转发；凭证按 `provider.envVar` → 前缀推导大写名 → 客户端请求头三级取
 - **Cloudflare Workers AI**（`@cf/*`）：上游格式即 `cloudflare-workers-ai`（Workers AI binding 原生格式），不经 HTTP 代理，由 `routing/router.ts` 直接分发到 `upstream/workers-ai.ts` 走 AI binding 转换
-- **分类器请求**（`anthropic-beta` 含 `dangerous-tool-use-*`、`body` 含 `safeguards`、或 system 含分类器安全监控特征）命中 `supports_classifier: false` 的 provider 且配置了兜底时，改写 `model` 为兜底目标
+- **分类器请求**（`anthropic-beta` 含 `dangerous-tool-use-*`、`body` 含 `safeguards`、或 system 含分类器安全监控特征）命中 `bans_classifier: true` 的 provider 且配置了兜底时，改写 `model` 为兜底目标
 
-新增 provider：在 `src/routing/providers.json` 加一项（`prefix` / `openaiBaseUrl` / `anthropicBaseUrl`（按上游格式二选一或都配）/ `supported_formats` / 可选 `envVar`、`supports_classifier`），并按前缀使用模型（如 `anthropic/claude-sonnet-4-5`）。
+新增 provider：在 `src/routing/providers.json` 加一项（`prefix` / `openaiBaseUrl` / `anthropicBaseUrl`（按上游格式二选一或都配）/ `supported_formats` / 可选 `envVar`、`bans_classifier`（上游拦截分类器请求时显式 true）），并按前缀使用模型（如 `anthropic/claude-sonnet-4-5`）。
 
 ## 分类器兜底
 
@@ -38,7 +38,7 @@
 
 Claude Code auto mode 的安全监控流程会向 Messages API 发分类器请求。当安全监控在本机运行时，分类器请求的 system prompt 含特定字符，部分 provider 的 WAF 会拦截这些字符导致分类器请求持续报错，auto mode 安全流程无法完成。
 
-网关为此增加 `supports_classifier` 配置：当请求路由到的 provider 不支持分类器（`supports_classifier: false`）时，把分类器请求改写到兜底 provider，绕过 WAF 拦截，让 auto mode 在自建/替代后端上继续可用。
+网关为此增加 `bans_classifier` 配置：当请求路由到的 provider 禁止分类器请求（`bans_classifier: true`，上游 WAF 拦截分类器请求）时，把分类器请求改写到兜底 provider，绕过 WAF 拦截，让 auto mode 在自建/替代后端上继续可用。
 
 ### 请求识别
 
@@ -52,17 +52,17 @@ Claude Code auto mode 的安全监控流程会向 Messages API 发分类器请�
 
 - 改写 `model` 为兜底目标（`providers.json` 顶层 `classifier.fallback`），请求 body 与 `anthropic-beta` 头原样透传——分类器协议要求 beta 头与 safeguards 成对转发给上游，网关只换路由、不动内容
 - 兜底凭证从网关侧环境解析（`envVar` 或前缀推导大写名），不取客户端请求头——前端凭证与原 provider 绑定，发给兜底 provider 语义已失效
-- 兜底改写只发生一次：兜底 provider 自身的 `supports_classifier` 不再参与判定，不会循环改写
+- 兜底改写只发生一次：兜底 provider 自身的 `bans_classifier` 不再参与判定，不会循环改写
 - 兜底 provider 未配置、解析不到凭证或无法服务本次入口格式（baseUrl 可解析）时，分类器请求原样透传给原 provider 并告警（改写后必 400 时不硬改）
 
 ### 降级操作
 
 当 Claude Code auto mode 分类器请求持续报错时：
 
-1. 在 `providers.json` 把会报错的 provider 标记为 `supports_classifier: false`
-2. 在顶层 `classifier.fallback` 配置一个不会报错的 provider 与模型名
+1. 在 `providers.json` 把会拦截分类器请求的 provider 标记为 `bans_classifier: true`
+2. 在顶层 `classifier.fallback` 配置一个不会拦截分类器请求的 provider 与模型名
 
-配置示例（把 `fj-189` 标记为不支持分类器，兜底到 `teleai`）：
+配置示例（把 `fj-189` 标记为禁止分类器（上游拦截分类器请求），兜底到 `teleai`）：
 
 ```json
 {
