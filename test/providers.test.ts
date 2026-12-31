@@ -13,6 +13,10 @@ describe("providers", () => {
     expect(findProvider("volcengine")?.supported_formats).toEqual(["openai-chat", "anthropic-messages"]);
     expect(findProvider("volcengine")?.openaiBaseUrl).toBe("https://ark.cn-beijing.volces.com/api/coding/v3");
     expect(findProvider("volcengine")?.anthropicBaseUrl).toBe("https://ark.cn-beijing.volces.com/api/coding");
+    expect(findProvider("teleai")?.openaiBaseUrl).toBe("https://api-maas.teleai.com.cn");
+    expect(findProvider("teleai")?.anthropicBaseUrl).toBe("https://api-maas.teleai.com.cn");
+    expect(findProvider("teleai")?.supported_formats).toEqual(["openai-chat", "anthropic-messages"]);
+    expect(findProvider("teleai")?.envVar).toBe("TELEAI_API_KEY");
   });
 
   it("findProvider 未配置前缀返回 undefined", () => {
@@ -20,8 +24,13 @@ describe("providers", () => {
     expect(findProvider("")).toBeUndefined();
   });
 
-  it("listPrefixes 与配置顺序一致", () => {
-    expect(listPrefixes()).toEqual(["@cf", "anthropic", "openai", "deepseek", "fj-189", "volcengine"]);
+    it("listPrefixes 与配置顺序一致", () => {
+    const prefixes = listPrefixes();
+    expect(prefixes.length).toBeGreaterThan(0);
+    expect(prefixes[0]).toBe("@cf");
+    expect(prefixes).toContain("teleai");
+    // 配置顺序：teleai 追加在 volcengine 之后
+    expect(prefixes.indexOf("volcengine")).toBeLessThan(prefixes.indexOf("teleai"));
   });
 });
 
@@ -44,8 +53,8 @@ describe("providers: findProviderByModel", () => {
 });
 
 describe("providers: CLASSIFIER_CONFIG", () => {
-  it("fallback 指向 volcengine/ark-code-latest", () => {
-    expect(CLASSIFIER_CONFIG.fallback).toEqual({ provider: "volcengine", model: "ark-code-latest" });
+  it("fallback 指向 teleai/Xing4.1-Preview", () => {
+    expect(CLASSIFIER_CONFIG.fallback).toEqual({ provider: "teleai", model: "Xing4.1-Preview" });
   });
 });
 

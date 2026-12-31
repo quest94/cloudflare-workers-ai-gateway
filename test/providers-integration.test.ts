@@ -27,9 +27,9 @@ function makeGatewayEnv(): Env {
 describe("provider 分流: /v1/chat/completions（OpenAI 入口）", () => {
   const env = makeGatewayEnv();
 
-  it("分类器请求（beta 头 + safeguards）打到 fj-189 → 改写转发 volcengine/ark-code-latest", async () => {
-    // 兜底 provider volcengine 配了 envVar：VOLCENGINE_API_KEY，env 需注入才命中改写分支
-    const fbEnv = { AI: { run: vi.fn() } as unknown as Env["AI"], VOLCENGINE_API_KEY: "volc-key" } as Env;
+  it("分类器请求（beta 头 + safeguards）打到 fj-189 → 改写转发 teleai/Xing4.1-Preview", async () => {
+    // 兜底 provider teleai 配了 envVar：TELEAI_API_KEY，env 需注入才命中改写分支
+    const fbEnv = { AI: { run: vi.fn() } as unknown as Env["AI"], TELEAI_API_KEY: "tele-key" } as Env;
     mockUpstream(200, '{"content":[{"type":"text","text":"verdict"}]}');
     const req = new Request("https://g.example.com/v1/chat/completions", {
       method: "POST",
@@ -47,25 +47,25 @@ describe("provider 分流: /v1/chat/completions（OpenAI 入口）", () => {
     const resp = await handleRequest(req, fbEnv);
     expect(resp.status).toBe(200);
     const fetchCalls = (globalThis.fetch as any).mock.calls;
-    expect(fetchCalls[0][0].url).toBe("https://ark.cn-beijing.volces.com/api/coding/v3/v1/chat/completions");
+    expect(fetchCalls[0][0].url).toBe("https://api-maas.teleai.com.cn/v1/chat/completions");
     const upstreamBody = JSON.parse(await (fetchCalls[0][0] as Request).text());
-    expect(upstreamBody.model).toBe("ark-code-latest");
+    expect(upstreamBody.model).toBe("Xing4.1-Preview");
     expect(upstreamBody.safeguards).toEqual([{ type: "none" }]);
   });
 
-  it("分类器请求直接打到兜底 provider（volcengine）→ 不二次改写，model 保持", async () => {
-    // 兜底改写只发生一次：volcengine 自身收到分类器请求时不再改写
-    const fbEnv = { AI: { run: vi.fn() } as unknown as Env["AI"], VOLCENGINE_API_KEY: "volc-key" } as Env;
+  it("分类器请求直接打到兜底 provider（teleai）→ 不二次改写，model 保持", async () => {
+    // 兜底改写只发生一次：teleai 自身收到分类器请求时不再改写
+    const fbEnv = { AI: { run: vi.fn() } as unknown as Env["AI"], TELEAI_API_KEY: "tele-key" } as Env;
     mockUpstream(200, '{"content":[{"type":"text","text":"verdict"}]}');
     const req = new Request("https://g.example.com/v1/chat/completions", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        Authorization: "Bearer volc-key",
+        Authorization: "Bearer tele-key",
         "anthropic-beta": "dangerous-tool-use-2026-09-03",
       },
       body: JSON.stringify({
-        model: "volcengine/ark-code",
+        model: "teleai/tele-chat",
         messages: [{ role: "user", content: "hi" }],
         safeguards: [{ type: "none" }],
       }),
@@ -74,7 +74,7 @@ describe("provider 分流: /v1/chat/completions（OpenAI 入口）", () => {
     expect(resp.status).toBe(200);
     const fetchCalls = (globalThis.fetch as any).mock.calls;
     const upstreamBody = JSON.parse(await (fetchCalls[0][0] as Request).text());
-    expect(upstreamBody.model).toBe("ark-code"); // 未二次改写为 ark-code-latest
+    expect(upstreamBody.model).toBe("tele-chat"); // 未二次改写为 Xing4.1-Preview
   });
 
   it("兜底 provider 未配 envVar（模拟）→ 分类器请求原样透传原 provider + 告警", async () => {
@@ -119,6 +119,20 @@ describe("provider 分流: /v1/chat/completions（OpenAI 入口）", () => {
     expect(fetchCalls[0][0].headers.get("Authorization")).toBe("Bearer sk-openai");
     const upstreamBody = JSON.parse(await (fetchCalls[0][0] as Request).text());
     expect(upstreamBody).toMatchObject({ messages: [{ role: "user", content: "hi" }] });
+  });
+
+  it("teleai（双格式 provider）经 OpenAI 入口直转：Authorization 透传 + URL 拼接", async () => {
+    mockUpstream(200, '{"choices":[{"message":{"content":"hi"}}]}');
+    const req = new Request("https://g.example.com/v1/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer sk-teleai" },
+      body: JSON.stringify({ model: "teleai/tele-chat", messages: [{ role: "user", content: "hi" }] }),
+    });
+    const resp = await handleRequest(req, env);
+    expect(resp.status).toBe(200);
+    const fetchCalls = (globalThis.fetch as any).mock.calls;
+    expect(fetchCalls[0][0].url).toBe("https://api-maas.teleai.com.cn/v1/chat/completions");
+    expect(fetchCalls[0][0].headers.get("Authorization")).toBe("Bearer sk-teleai");
   });
 
   it("上游返回非 200 → 直转分支透传上游状态码与错误体", async () => {

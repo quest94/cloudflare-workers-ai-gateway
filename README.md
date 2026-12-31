@@ -62,12 +62,12 @@ Claude Code auto mode 的安全监控流程会向 Messages API 发分类器请�
 1. 在 `providers.json` 把会报错的 provider 标记为 `supports_classifier: false`
 2. 在顶层 `classifier.fallback` 配置一个不会报错的 provider 与模型名
 
-配置示例（把 `fj-189` 标记为不支持分类器，兜底到 `volcengine`）：
+配置示例（把 `fj-189` 标记为不支持分类器，兜底到 `teleai`）：
 
 ```json
 {
   "classifier": {
-    "fallback": { "provider": "volcengine", "model": "ark-code-latest" }
+    "fallback": { "provider": "teleai", "model": "Xing4.1-Preview" }
   }
 }
 ```
@@ -96,11 +96,12 @@ Workers AI（`@cf/*`）路由需配置 `WORKERS_AI_API_KEY`：
 npx wrangler secret put WORKERS_AI_API_KEY
 ```
 
-其他 provider 按 `src/routing/providers.json` 中各 provider 的 `envVar` 配置 secret（如 `ANTHROPIC_API_KEY`、`VOLCENGINE_API_KEY`）：
+其他 provider 按 `src/routing/providers.json` 中各 provider 的 `envVar` 配置 secret（如 `ANTHROPIC_API_KEY`、`VOLCENGINE_API_KEY`、`TELEAI_API_KEY`）：
 
 ```bash
 npx wrangler secret put ANTHROPIC_API_KEY
 npx wrangler secret put VOLCENGINE_API_KEY
+npx wrangler secret put TELEAI_API_KEY
 ```
 
 > **不要**将 API Key 写入 `wrangler.jsonc` 的 `vars` 字段。
