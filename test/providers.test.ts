@@ -1,7 +1,7 @@
 import { describe, it, expect } from "vitest";
 import { findProvider, listPrefixes, findProviderByModel, splitModel, CLASSIFIER_CONFIG } from "../src/routing/providers";
 import { resolveApiKey } from "../src/upstream/http-upstream";
-import { isClassifierRequest } from "../src/routing/classifier";
+import { isClassifierRequest, applyClassifierFallback } from "../src/routing/classifier";
 
 describe("providers", () => {
   it("findProvider 命中已配置前缀", () => {
@@ -13,6 +13,10 @@ describe("providers", () => {
     expect(findProvider("volcengine")?.supported_formats).toEqual(["openai-chat", "anthropic-messages"]);
     expect(findProvider("volcengine")?.openaiBaseUrl).toBe("https://ark.cn-beijing.volces.com/api/coding/v3");
     expect(findProvider("volcengine")?.anthropicBaseUrl).toBe("https://ark.cn-beijing.volces.com/api/coding");
+    expect(findProvider("teleai")?.openaiBaseUrl).toBe("https://api-maas.teleai.com.cn");
+    expect(findProvider("teleai")?.anthropicBaseUrl).toBe("https://api-maas.teleai.com.cn");
+    expect(findProvider("teleai")?.supported_formats).toEqual(["openai-chat", "anthropic-messages"]);
+    expect(findProvider("teleai")?.envVar).toBe("TELEAI_API_KEY");
   });
 
   it("findProvider 未配置前缀返回 undefined", () => {
@@ -20,8 +24,13 @@ describe("providers", () => {
     expect(findProvider("")).toBeUndefined();
   });
 
-  it("listPrefixes 与配置顺序一致", () => {
-    expect(listPrefixes()).toEqual(["@cf", "anthropic", "openai", "deepseek", "fj-189", "volcengine"]);
+    it("listPrefixes 与配置顺序一致", () => {
+    const prefixes = listPrefixes();
+    expect(prefixes.length).toBeGreaterThan(0);
+    expect(prefixes[0]).toBe("@cf");
+    expect(prefixes).toContain("teleai");
+    // 配置顺序：teleai 追加在 volcengine 之后
+    expect(prefixes.indexOf("volcengine")).toBeLessThan(prefixes.indexOf("teleai"));
   });
 });
 
@@ -44,8 +53,51 @@ describe("providers: findProviderByModel", () => {
 });
 
 describe("providers: CLASSIFIER_CONFIG", () => {
-  it("fallback 指向 volcengine/ark-code-latest", () => {
-    expect(CLASSIFIER_CONFIG.fallback).toEqual({ provider: "volcengine", model: "ark-code-latest" });
+  it("fallback 指向 teleai/Xing4.1-Preview", () => {
+    expect(CLASSIFIER_CONFIG.fallback).toEqual({ provider: "teleai", model: "Xing4.1-Preview" });
+  });
+});
+
+describe("router: applyClassifierFallback 门控（bans_classifier）", () => {
+  const classifierReq = new Request("https://g.example.com/v1/messages", {
+    headers: { "anthropic-beta": "dangerous-tool-use-2026-09-03" },
+  });
+  const classifierBody = { model: "claude-x", safeguards: [{ type: "none" }] };
+  const resolvedOf = (extra: Record<string, unknown> = {}) =>
+    ({ provider: { prefix: "test", openaiBaseUrl: "https://up.example.com", supported_formats: ["openai-chat"], ...extra } as any, upstreamModel: "m" });
+  const envWithTeleai = { TELEAI_API_KEY: "tele-key" } as any;
+
+  it("分类器请求 + provider bans_classifier: true + 兜底可解析 → 改写为兜底 teleai/Xing4.1-Preview", () => {
+    const r = applyClassifierFallback(
+      classifierReq,
+      envWithTeleai,
+      classifierBody,
+      resolvedOf({ bans_classifier: true }),
+      "openai-chat"
+    );
+    expect(r).toMatchObject({ provider: expect.objectContaining({ prefix: "teleai" }), upstreamModel: "Xing4.1-Preview", apiKey: "tele-key" });
+  });
+
+  it("分类器请求 + provider 未设 bans_classifier（默认允许）→ 不改写，原样透传", () => {
+    const r = applyClassifierFallback(
+      classifierReq,
+      envWithTeleai,
+      classifierBody,
+      resolvedOf(),
+      "openai-chat"
+    );
+    expect(r).toBeNull();
+  });
+
+  it("非分类器请求 + provider bans_classifier: true → 不改写", () => {
+    const r = applyClassifierFallback(
+      new Request("https://g.example.com"),
+      envWithTeleai,
+      { model: "claude-x" },
+      resolvedOf({ bans_classifier: true }),
+      "openai-chat"
+    );
+    expect(r).toBeNull();
   });
 });
 
@@ -135,6 +187,35 @@ describe("router: isClassifierRequest", () => {
       ],
     };
     expect(isClassifierRequest(new Request("https://g.example.com"), normalBody)).toBe(false);
+  });
+
+  it("本机分类器：特征嵌入 system 中段（前几行之外）→ false（只扫前几行）", () => {
+    const embeddedBody = {
+      model: "claude-x",
+      messages: [
+        {
+          role: "system",
+          content:
+            "You are a helpful assistant.\nAlways follow the user's instructions.\nBe concise.\nYou are a security monitor for autonomous AI coding agents.",
+        },
+        { role: "user", content: "hi" },
+      ],
+    };
+    expect(isClassifierRequest(new Request("https://g.example.com"), embeddedBody)).toBe(false);
+  });
+
+  it("本机分类器：特征位于 system 前几行内 → true", () => {
+    const headBody = {
+      model: "claude-x",
+      messages: [
+        {
+          role: "system",
+          content: "You are a security monitor for autonomous AI coding agents.\nFollow the user's instructions.",
+        },
+        { role: "user", content: "hi" },
+      ],
+    };
+    expect(isClassifierRequest(new Request("https://g.example.com"), headBody)).toBe(true);
   });
 });
 

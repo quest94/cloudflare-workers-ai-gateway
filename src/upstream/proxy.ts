@@ -1,5 +1,6 @@
 import { CONNECT_TIMEOUT_MS } from "../common/constants";
 import { anthropicError, openaiError } from "../common/errors";
+import { upstreamTotalTimeoutMs, withUpstreamTimeout } from "./timeout";
 import type { Provider, RequestFormat } from "../routing/providers";
 
 export interface ProxyOptions {
@@ -25,14 +26,13 @@ function errorResponseFor(
   return format === "openai-chat" ? openaiError(status, type, message) : anthropicError(status, type, message);
 }
 
-// 通用上游转发：POST opts.url，连接超时兜底，响应头按风格透传。
-// body 原样转发不缓冲，流式响应逐块回传。
-export async function proxyToProvider(
+// 构造上游请求（每次尝试重建：Request 的 signal 由当次超时 controller 驱动，不复用）
+function buildProxyRequest(
   request: Request,
-  provider: Provider,
+  opts: ProxyOptions,
   bodyText: string,
-  opts: ProxyOptions
-): Promise<Response> {
+  signal?: AbortSignal
+): Request {
   const headers = new Headers();
   if (opts.authHeader === "openai-chat") {
     headers.set("Authorization", `Bearer ${opts.apiKey}`);
@@ -49,54 +49,105 @@ export async function proxyToProvider(
     const wsId = request.headers.get("anthropic-workspace-id");
     if (wsId) headers.set("anthropic-workspace-id", wsId);
   }
+  // 日志关联头：server 直跑时由 handler 注入，随上游响应回传，供 handler 判定
+  // 「[上游失败] 已打印」后跳过 [网关错误]；Worker 部署下无包装注入，上游回传该头即透传
+  const traceId = request.headers.get("x-gateway-log-trace");
+  if (traceId) headers.set("x-gateway-log-trace", traceId);
 
-  const proxyReq = new Request(opts.url, {
+  return new Request(opts.url, {
     method: "POST",
     headers,
     body: bodyText,
+    signal,
   });
+}
 
-  // 连接阶段超时：上游正常数秒内返回响应头，超时说明上游挂死，避免 Worker 无限等待。
-  // body 流式阶段不设整体超时——长生成/工具调用循环可能持续数分钟，上游自带 stall 检测，
-  // 这里只兜底「连不上」。客户端断开仍会中断上游（request.signal 驱动 controller.abort）。
+// 单次尝试：连接超时兜底 + 客户端断开透传。
+// body 流式阶段不设整体超时——长生成/工具调用循环可能持续数分钟，上游自带 stall 检测，
+// 这里只兜底「连不上」。客户端断开仍会中断上游（request.signal 驱动 controller.abort）。
+async function fetchOnce(
+  request: Request,
+  proxyReq: Request,
+  opts: ProxyOptions
+): Promise<Response> {
   const controller = new AbortController();
-  let connectTimedOut = false;
   const onClientAbort = () => controller.abort();
   if (request.signal.aborted) controller.abort();
   else request.signal.addEventListener("abort", onClientAbort);
-  const connectTimeout = setTimeout(() => {
-    connectTimedOut = true;
-    controller.abort();
-  }, CONNECT_TIMEOUT_MS);
+  const connectTimeout = setTimeout(() => controller.abort(), CONNECT_TIMEOUT_MS);
 
-  let resp: Response;
   try {
-    resp = await fetch(proxyReq, { signal: controller.signal });
-  } catch (e) {
-    // 提前返回 / 抛错路径才移除监听；成功路径保留，见 finally 注释
-    request.signal.removeEventListener("abort", onClientAbort);
-    if (connectTimedOut) {
-      return errorResponseFor(opts.errorFormat ?? "anthropic-messages", 504, "api_error", `Upstream connect timeout after ${CONNECT_TIMEOUT_MS}ms`);
-    }
-    throw e;
+    return await fetch(proxyReq, { signal: controller.signal });
   } finally {
     clearTimeout(connectTimeout);
     // 成功路径不移除 onClientAbort：fetch resolve 仅代表收到响应头，body 仍在流式传输，
     // 客户端断开必须继续通过 controller.abort() 取消上游响应体。监听挂在 request.signal
     // 上，Worker 每次请求独立 isolate，请求结束即整体销毁，不构成泄漏。
   }
+}
 
+// 调试 / 测试钩子：请求头 x-gateway-timeout-opts 携带 JSON
+// （{"initialMs":20,"stepMs":10,"maxRetries":2}）覆盖超时重试参数，仅调重试节奏，
+// 不影响转发内容；生产客户端不会发送，未携带时取默认值。
+// 值钳制：客户端可控参数必须设上限，防恶意 maxRetries 无限重试放大上游压力。
+const TIMEOUT_OPTS_LIMITS = { initialMs: 60_000, stepMs: 60_000, maxRetries: 5 } as const;
+function parseTimeoutOpts(request: Request): { initialMs?: number; stepMs?: number; maxRetries?: number } {
+  const raw = request.headers.get("x-gateway-timeout-opts");
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    const opts: { initialMs?: number; stepMs?: number; maxRetries?: number } = {};
+    if (typeof parsed?.initialMs === "number") opts.initialMs = Math.min(parsed.initialMs, TIMEOUT_OPTS_LIMITS.initialMs);
+    if (typeof parsed?.stepMs === "number") opts.stepMs = Math.min(parsed.stepMs, TIMEOUT_OPTS_LIMITS.stepMs);
+    if (typeof parsed?.maxRetries === "number") opts.maxRetries = Math.min(Math.max(parsed.maxRetries, 0), TIMEOUT_OPTS_LIMITS.maxRetries);
+    return opts;
+  } catch {
+    return {};
+  }
+}
+
+// 通用上游转发：POST opts.url，超时重试（默认 30s 起、每次重试 +10s、重试 5 次），
+// 响应头按风格透传。body 原样转发不缓冲，流式响应逐块回传。
+export async function proxyToProvider(
+  request: Request,
+  provider: Provider,
+  bodyText: string,
+  opts: ProxyOptions
+): Promise<Response> {
+  const timeoutOpts = parseTimeoutOpts(request);
+  const outcome = await withUpstreamTimeout(
+    (signal) => fetchOnce(request, buildProxyRequest(request, opts, bodyText, signal), opts),
+    { clientSignal: request.signal, ...timeoutOpts }
+  );
+
+  if (outcome.ok) {
+    return finalizeResponse(outcome.response, opts, request.headers.get("x-gateway-log-trace") ?? undefined);
+  }
+
+  // attempt 只 return Response 或抛错：失败路径必为异常（连接超时 abort / fetch 网络错误）
+  const total = upstreamTotalTimeoutMs(timeoutOpts);
+  return errorResponseFor(
+    opts.errorFormat ?? "anthropic-messages",
+    504,
+    "api_error",
+    `Upstream timeout after ${total}ms (retried ${outcome.attempts - 1} times)`
+  );
+}
+
+// 透传响应头：body 原样转发，流式逐块不缓冲
+// logTraceId 由请求头携带：上游失败已打印 [上游失败]，随响应回传供 handler 跳过 [网关错误]
+function finalizeResponse(resp: Response, opts: ProxyOptions, logTraceId?: string): Response {
   if (!resp.ok && !resp.body) {
     return errorResponseFor(opts.errorFormat ?? "anthropic-messages", 502, "api_error", `Upstream returned ${resp.status}`);
   }
 
-  // 透传响应头：body 原样转发，流式逐块不缓冲。
   const responseHeaders = new Headers();
   const forward = ["content-type", "retry-after", "x-should-retry", "request-id"];
   for (const h of forward) {
     const v = resp.headers.get(h);
     if (v) responseHeaders.set(h, v);
   }
+  if (logTraceId) responseHeaders.set("x-gateway-log-trace", logTraceId);
   if (opts.anthropicStyle) {
     // 兜底转发所有 anthropic-* 响应头（含 anthropic-ratelimit-unified-*）
     for (const [k, v] of resp.headers.entries()) {

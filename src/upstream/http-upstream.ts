@@ -86,6 +86,8 @@ export async function handleHttpUpstream(
   }
   const upstreamUrl = baseUrl + (format === "openai-chat" ? "/v1/chat/completions" : "/v1/messages");
   const converters = buildConverters(entryFormat, format);
+  // 日志关联头：[上游失败] 已打印时随响应回传，handler 据此跳过 [网关错误]
+  const logTraceId = request.headers.get("x-gateway-log-trace") ?? undefined;
 
   // 上游只认裸模型名：改写为 upstreamModel（前端看到的 model 保持原样）
   const upstreamBody = { ...body, model: upstreamModel };
@@ -126,7 +128,9 @@ export async function handleHttpUpstream(
       if (parsed?.error?.type) upstreamType = parsed.error.type;
       else if (parsed?.type) upstreamType = parsed.type;
     } catch {}
-    return err(resp.status, upstreamType, text || `Upstream returned ${resp.status}`);
+    const errResp = err(resp.status, upstreamType, text || `Upstream returned ${resp.status}`);
+    if (logTraceId) errResp.headers.set("x-gateway-log-trace", logTraceId);
+    return errResp;
   }
 
   const clientModel = body.model; // 前端看到的 model 保持原样
@@ -139,8 +143,11 @@ export async function handleHttpUpstream(
     for (const [k, v] of resp.headers.entries()) {
       if (k === "content-type" || k === "retry-after" || k === "request-id") headers.set(k, v);
     }
+    if (logTraceId) headers.set("x-gateway-log-trace", logTraceId);
     return new Response(streamResp.body, { status: resp.status, headers });
   }
   // 非流式：聚合上游 SSE 后按前端格式单发
-  return converters.nonStream(resp.body as unknown as AsyncIterable<string | Uint8Array>, clientModel);
+  const nonStreamResp = await converters.nonStream(resp.body as unknown as AsyncIterable<string | Uint8Array>, clientModel);
+  if (logTraceId) nonStreamResp.headers.set("x-gateway-log-trace", logTraceId);
+  return nonStreamResp;
 }

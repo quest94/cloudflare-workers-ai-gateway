@@ -8,7 +8,6 @@
       "prefix": "anthropic",
       "anthropicBaseUrl": "https://api.anthropic.com",
       "supported_formats": ["anthropic-messages"],
-      "supports_classifier": true,
       "envVar": "ANTHROPIC_API_KEY"
     },
     {
@@ -26,7 +25,7 @@
       "prefix": "fj-189",
       "openaiBaseUrl": "https://api-ai.fj.189.cn:9443/ai",
       "supported_formats": ["openai-chat"],
-      "supports_classifier": false
+      "bans_classifier": true
     },
     {
       "prefix": "volcengine",
@@ -34,9 +33,16 @@
       "anthropicBaseUrl": "https://ark.cn-beijing.volces.com/api/coding",
       "supported_formats": ["openai-chat", "anthropic-messages"],
       "envVar": "VOLCENGINE_API_KEY"
+    },
+    {
+      "prefix": "teleai",
+      "openaiBaseUrl": "https://api-maas.teleai.com.cn",
+      "anthropicBaseUrl": "https://api-maas.teleai.com.cn",
+      "supported_formats": ["openai-chat", "anthropic-messages"],
+      "envVar": "TELEAI_API_KEY"
     }
   ],
   "classifier": {
-    "fallback": { "provider": "volcengine", "model": "ark-code-latest" }
+    "fallback": { "provider": "teleai", "model": "Xing4.1-Preview" }
   }
 }

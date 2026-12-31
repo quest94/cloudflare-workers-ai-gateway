@@ -1,7 +1,9 @@
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, vi, afterEach } from "vitest";
 import { handleRequest } from "../src/entry/index";
 import type { Env } from "../src/common/env";
 import { makeEnv } from "./helpers";
+
+afterEach(() => vi.unstubAllGlobals());
 
 // ===== Provider 分流集成测试 =====
 // 用 vi.stubGlobal("fetch") 模拟上游，断言路由、凭证头、body 转换与响应格式。
@@ -25,9 +27,9 @@ function makeGatewayEnv(): Env {
 describe("provider 分流: /v1/chat/completions（OpenAI 入口）", () => {
   const env = makeGatewayEnv();
 
-  it("分类器请求（beta 头 + safeguards）打到 fj-189 → 改写转发 volcengine/ark-code-latest", async () => {
-    // 兜底 provider volcengine 配了 envVar：VOLCENGINE_API_KEY，env 需注入才命中改写分支
-    const fbEnv = { AI: { run: vi.fn() } as unknown as Env["AI"], VOLCENGINE_API_KEY: "volc-key" } as Env;
+  it("分类器请求（beta 头 + safeguards）打到 fj-189 → 改写转发 teleai/Xing4.1-Preview", async () => {
+    // 兜底 provider teleai 配了 envVar：TELEAI_API_KEY，env 需注入才命中改写分支
+    const fbEnv = { AI: { run: vi.fn() } as unknown as Env["AI"], TELEAI_API_KEY: "tele-key" } as Env;
     mockUpstream(200, '{"content":[{"type":"text","text":"verdict"}]}');
     const req = new Request("https://g.example.com/v1/chat/completions", {
       method: "POST",
@@ -45,25 +47,25 @@ describe("provider 分流: /v1/chat/completions（OpenAI 入口）", () => {
     const resp = await handleRequest(req, fbEnv);
     expect(resp.status).toBe(200);
     const fetchCalls = (globalThis.fetch as any).mock.calls;
-    expect(fetchCalls[0][0].url).toBe("https://ark.cn-beijing.volces.com/api/coding/v3/v1/chat/completions");
+    expect(fetchCalls[0][0].url).toBe("https://api-maas.teleai.com.cn/v1/chat/completions");
     const upstreamBody = JSON.parse(await (fetchCalls[0][0] as Request).text());
-    expect(upstreamBody.model).toBe("ark-code-latest");
+    expect(upstreamBody.model).toBe("Xing4.1-Preview");
     expect(upstreamBody.safeguards).toEqual([{ type: "none" }]);
   });
 
-  it("分类器请求直接打到兜底 provider（volcengine）→ 不二次改写，model 保持", async () => {
-    // 兜底改写只发生一次：volcengine 自身收到分类器请求时不再改写
-    const fbEnv = { AI: { run: vi.fn() } as unknown as Env["AI"], VOLCENGINE_API_KEY: "volc-key" } as Env;
+  it("分类器请求直接打到兜底 provider（teleai）→ 不二次改写，model 保持", async () => {
+    // 兜底改写只发生一次：teleai 自身收到分类器请求时不再改写
+    const fbEnv = { AI: { run: vi.fn() } as unknown as Env["AI"], TELEAI_API_KEY: "tele-key" } as Env;
     mockUpstream(200, '{"content":[{"type":"text","text":"verdict"}]}');
     const req = new Request("https://g.example.com/v1/chat/completions", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        Authorization: "Bearer volc-key",
+        Authorization: "Bearer tele-key",
         "anthropic-beta": "dangerous-tool-use-2026-09-03",
       },
       body: JSON.stringify({
-        model: "volcengine/ark-code",
+        model: "teleai/tele-chat",
         messages: [{ role: "user", content: "hi" }],
         safeguards: [{ type: "none" }],
       }),
@@ -72,7 +74,7 @@ describe("provider 分流: /v1/chat/completions（OpenAI 入口）", () => {
     expect(resp.status).toBe(200);
     const fetchCalls = (globalThis.fetch as any).mock.calls;
     const upstreamBody = JSON.parse(await (fetchCalls[0][0] as Request).text());
-    expect(upstreamBody.model).toBe("ark-code"); // 未二次改写为 ark-code-latest
+    expect(upstreamBody.model).toBe("tele-chat"); // 未二次改写为 Xing4.1-Preview
   });
 
   it("兜底 provider 未配 envVar（模拟）→ 分类器请求原样透传原 provider + 告警", async () => {
@@ -117,6 +119,20 @@ describe("provider 分流: /v1/chat/completions（OpenAI 入口）", () => {
     expect(fetchCalls[0][0].headers.get("Authorization")).toBe("Bearer sk-openai");
     const upstreamBody = JSON.parse(await (fetchCalls[0][0] as Request).text());
     expect(upstreamBody).toMatchObject({ messages: [{ role: "user", content: "hi" }] });
+  });
+
+  it("teleai（双格式 provider）经 OpenAI 入口直转：Authorization 透传 + URL 拼接", async () => {
+    mockUpstream(200, '{"choices":[{"message":{"content":"hi"}}]}');
+    const req = new Request("https://g.example.com/v1/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer sk-teleai" },
+      body: JSON.stringify({ model: "teleai/tele-chat", messages: [{ role: "user", content: "hi" }] }),
+    });
+    const resp = await handleRequest(req, env);
+    expect(resp.status).toBe(200);
+    const fetchCalls = (globalThis.fetch as any).mock.calls;
+    expect(fetchCalls[0][0].url).toBe("https://api-maas.teleai.com.cn/v1/chat/completions");
+    expect(fetchCalls[0][0].headers.get("Authorization")).toBe("Bearer sk-teleai");
   });
 
   it("上游返回非 200 → 直转分支透传上游状态码与错误体", async () => {
@@ -177,8 +193,31 @@ describe("provider 分流: /v1/chat/completions（OpenAI 入口）", () => {
     expect(text).toContain('"usage":{');
   });
 
+  it("anthropic/claude-x 经 OpenAI 入口（转换分支）+ 上游 502 → 错误响应回传日志关联头", async () => {
+    // 覆盖 http-upstream 转换分支（跨格式）：非 2xx 由 err() 构造，logTraceId 随响应回传
+    mockUpstream(502, '{"error":{"message":"upstream boom"}}');
+    const req = new Request("https://g.example.com/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer sk-ant",
+        "x-gateway-log-trace": "trace-xyz",
+      },
+      body: JSON.stringify({
+        model: "anthropic/claude-x",
+        messages: [{ role: "user", content: "hi" }],
+        stream: true,
+        stream_options: { include_usage: true },
+      }),
+    });
+    const resp = await handleRequest(req, env);
+    expect(resp.status).toBe(502);
+    expect(resp.headers.get("x-gateway-log-trace")).toBe("trace-xyz");
+  });
+
   it("@cf/* 经 OpenAI 入口走 Workers AI 转换（Review Focus：workers-ai 双入口）", async () => {
     const cfEnv = makeEnv(['data: {"response":"hi"}']);
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("{}")));
     const req = new Request("https://g.example.com/v1/chat/completions", {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: "Bearer secret" },
@@ -206,6 +245,42 @@ describe("provider 分流: /v1/chat/completions（OpenAI 入口）", () => {
 
 describe("provider 分流: /v1/messages（Anthropic 入口）", () => {
   const env = makeGatewayEnv();
+
+  it("日志关联头随请求透传上游并回传（[上游失败] 去重链路）", async () => {
+    mockUpstream(500, '{"error":{"message":"boom"}}');
+    const req = new Request("https://g.example.com/v1/messages", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-api-key": "sk-ant",
+        "x-gateway-log-trace": "trace-abc",
+      },
+      body: JSON.stringify({ model: "anthropic/claude-sonnet-4-5", max_tokens: 100, messages: [{ role: "user", content: "hi" }] }),
+    });
+    const resp = await handleRequest(req, env);
+    expect(resp.status).toBe(500);
+    const fetchCalls = (globalThis.fetch as any).mock.calls;
+    expect(fetchCalls[0][0].headers.get("x-gateway-log-trace")).toBe("trace-abc"); // 请求侧透传
+    expect(resp.headers.get("x-gateway-log-trace")).toBe("trace-abc"); // 响应侧回传
+  });
+
+  it("teleai 经 Anthropic 入口直转：x-api-key 透传 + URL 拼接", async () => {
+    mockUpstream(200, '{"content":[{"type":"text","text":"hi"}]}');
+    const req = new Request("https://g.example.com/v1/messages", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-api-key": "sk-teleai",
+        "anthropic-version": "2023-06-01",
+      },
+      body: JSON.stringify({ model: "teleai/tele-chat", max_tokens: 100, messages: [{ role: "user", content: "hi" }] }),
+    });
+    const resp = await handleRequest(req, env);
+    expect(resp.status).toBe(200);
+    const fetchCalls = (globalThis.fetch as any).mock.calls;
+    expect(fetchCalls[0][0].url).toBe("https://api-maas.teleai.com.cn/v1/messages");
+    expect(fetchCalls[0][0].headers.get("x-api-key")).toBe("sk-teleai");
+  });
 
   it("anthropic/claude-x 直转上游：x-api-key 透传 + anthropic-beta 保留", async () => {
     mockUpstream(200, '{"content":[{"type":"text","text":"hi"}]}');
@@ -381,6 +456,7 @@ describe("provider 分流: /v1/messages（Anthropic 入口）", () => {
 describe("回归: 原有行为不变", () => {
   it("@cf/* 经 Anthropic 入口走 Workers AI 转换", async () => {
     const cfEnv = makeEnv(['data: {"response":"hi"}']);
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("{}")));
     const req = new Request("https://g.example.com/v1/messages", {
       method: "POST",
       headers: { "Content-Type": "application/json", "x-api-key": "secret" },
@@ -393,5 +469,66 @@ describe("回归: 原有行为不变", () => {
     const resp = await handleRequest(req, cfEnv);
     expect(resp.status).toBe(200);
     expect((globalThis.fetch as any).mock.calls.length).toBe(0);
+  });
+});
+
+describe("proxyToProvider 超时重试接线", () => {
+  it("上游持续超时 → 重试 maxRetries 次后返回 504，报告总超时（各次窗口累加）", async () => {
+    const fetchCalls: Request[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: Request) => {
+        fetchCalls.push(input);
+        // 上游挂起：拿不到响应头（连接超时兜底不触发，整体超时先到）
+        await new Promise((r) => setTimeout(r, 200));
+        throw new TypeError("fetch failed");
+      })
+    );
+    const req = new Request("https://g.example.com/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer sk-openai",
+        "x-gateway-timeout-opts": JSON.stringify({ initialMs: 20, stepMs: 10, maxRetries: 2 }),
+      },
+      body: JSON.stringify({ model: "openai/gpt-4o", messages: [{ role: "user", content: "hi" }] }),
+    });
+    const resp = await handleRequest(req, makeGatewayEnv());
+    expect(resp.status).toBe(504);
+    const data = await resp.json();
+    // 总超时 = 3 次尝试窗口之和 20+30+40 = 90ms；重试次数 = 2
+    expect(data.error.message).toBe("Upstream timeout after 90ms (retried 2 times)");
+    expect(fetchCalls.length).toBe(3);
+    // 每次尝试重建 Request，signal 不同（超时 controller 驱动）
+    expect(fetchCalls[0].signal).not.toBe(fetchCalls[1].signal);
+    // 凭证头在每次尝试都带上
+    expect(fetchCalls[2].headers.get("Authorization")).toBe("Bearer sk-openai");
+  });
+
+  it("上游持续超时（Anthropic 入口）→ 错误体按 Anthropic 格式", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        await new Promise((r) => setTimeout(r, 200));
+        throw new TypeError("fetch failed");
+      })
+    );
+    const req = new Request("https://g.example.com/v1/messages", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-api-key": "sk-ant",
+        "x-gateway-timeout-opts": JSON.stringify({ initialMs: 20, stepMs: 10, maxRetries: 2 }),
+      },
+      body: JSON.stringify({
+        model: "anthropic/claude-x",
+        max_tokens: 100,
+        messages: [{ role: "user", content: "hi" }],
+      }),
+    });
+    const resp = await handleRequest(req, makeGatewayEnv());
+    expect(resp.status).toBe(504);
+    const data = await resp.json();
+    expect(data).toMatchObject({ type: "error", error: { type: "api_error" } });
   });
 });
