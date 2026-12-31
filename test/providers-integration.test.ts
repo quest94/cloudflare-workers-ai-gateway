@@ -193,6 +193,28 @@ describe("provider 分流: /v1/chat/completions（OpenAI 入口）", () => {
     expect(text).toContain('"usage":{');
   });
 
+  it("anthropic/claude-x 经 OpenAI 入口（转换分支）+ 上游 502 → 错误响应回传日志关联头", async () => {
+    // 覆盖 http-upstream 转换分支（跨格式）：非 2xx 由 err() 构造，logTraceId 随响应回传
+    mockUpstream(502, '{"error":{"message":"upstream boom"}}');
+    const req = new Request("https://g.example.com/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer sk-ant",
+        "x-gateway-log-trace": "trace-xyz",
+      },
+      body: JSON.stringify({
+        model: "anthropic/claude-x",
+        messages: [{ role: "user", content: "hi" }],
+        stream: true,
+        stream_options: { include_usage: true },
+      }),
+    });
+    const resp = await handleRequest(req, env);
+    expect(resp.status).toBe(502);
+    expect(resp.headers.get("x-gateway-log-trace")).toBe("trace-xyz");
+  });
+
   it("@cf/* 经 OpenAI 入口走 Workers AI 转换（Review Focus：workers-ai 双入口）", async () => {
     const cfEnv = makeEnv(['data: {"response":"hi"}']);
     vi.stubGlobal("fetch", vi.fn(async () => new Response("{}")));
@@ -223,6 +245,42 @@ describe("provider 分流: /v1/chat/completions（OpenAI 入口）", () => {
 
 describe("provider 分流: /v1/messages（Anthropic 入口）", () => {
   const env = makeGatewayEnv();
+
+  it("日志关联头随请求透传上游并回传（[上游失败] 去重链路）", async () => {
+    mockUpstream(500, '{"error":{"message":"boom"}}');
+    const req = new Request("https://g.example.com/v1/messages", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-api-key": "sk-ant",
+        "x-gateway-log-trace": "trace-abc",
+      },
+      body: JSON.stringify({ model: "anthropic/claude-sonnet-4-5", max_tokens: 100, messages: [{ role: "user", content: "hi" }] }),
+    });
+    const resp = await handleRequest(req, env);
+    expect(resp.status).toBe(500);
+    const fetchCalls = (globalThis.fetch as any).mock.calls;
+    expect(fetchCalls[0][0].headers.get("x-gateway-log-trace")).toBe("trace-abc"); // 请求侧透传
+    expect(resp.headers.get("x-gateway-log-trace")).toBe("trace-abc"); // 响应侧回传
+  });
+
+  it("teleai 经 Anthropic 入口直转：x-api-key 透传 + URL 拼接", async () => {
+    mockUpstream(200, '{"content":[{"type":"text","text":"hi"}]}');
+    const req = new Request("https://g.example.com/v1/messages", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-api-key": "sk-teleai",
+        "anthropic-version": "2023-06-01",
+      },
+      body: JSON.stringify({ model: "teleai/tele-chat", max_tokens: 100, messages: [{ role: "user", content: "hi" }] }),
+    });
+    const resp = await handleRequest(req, env);
+    expect(resp.status).toBe(200);
+    const fetchCalls = (globalThis.fetch as any).mock.calls;
+    expect(fetchCalls[0][0].url).toBe("https://api-maas.teleai.com.cn/v1/messages");
+    expect(fetchCalls[0][0].headers.get("x-api-key")).toBe("sk-teleai");
+  });
 
   it("anthropic/claude-x 直转上游：x-api-key 透传 + anthropic-beta 保留", async () => {
     mockUpstream(200, '{"content":[{"type":"text","text":"hi"}]}');

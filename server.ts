@@ -77,13 +77,16 @@ export const handler = async (req: any, res: any) => {
   }
   const request = new Request(url, {
     method: req.method,
-    headers: req.headers,
+    // 日志关联 ID 随请求注入上游，响应回传后 handler 据此判定「[上游失败] 已打印」
+    // → 跳过 [网关错误]，避免同一请求双份日志；上游不透传该头，无副作用
+    headers: { ...req.headers, "x-gateway-log-trace": crypto.randomUUID() },
     body: bodyText,
     signal: abortController.signal,
   });
   const response = await handleRequest(request, env);
-  // 网关层错误（4xx/5xx，含 Missing API key / 未知前缀等）也打印请求与响应
-  if (response.status >= 400) {
+  // 网关层错误（4xx/5xx，含 Missing API key / 未知前缀等）也打印请求与响应；
+  // 上游失败已由 fetchWithUpstreamLog 打印 [上游失败]（响应头带关联 ID）时跳过，避免重复
+  if (response.status >= 400 && !response.headers.get("x-gateway-log-trace")) {
     try {
       const bodyObj = bodyText ? JSON.parse(bodyText) : {};
       const authHeaders = credentialHeadersOnly(req.headers);
@@ -95,6 +98,8 @@ export const handler = async (req: any, res: any) => {
       console.log(`  响应体: ${respBody}`);
     } catch {}
   }
+  // 关联头仅内部判定用，不泄漏给客户端
+  response.headers.delete("x-gateway-log-trace");
   // set-cookie 多值头在 Node http 下是数组，Object.fromEntries 会序列化成 [object Array]，展开为多行
   const respHeaders: Record<string, string | string[]> = {};
   for (const [k, v] of response.headers) {

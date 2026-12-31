@@ -49,6 +49,10 @@ function buildProxyRequest(
     const wsId = request.headers.get("anthropic-workspace-id");
     if (wsId) headers.set("anthropic-workspace-id", wsId);
   }
+  // 日志关联头：server 直跑时由 handler 注入，随上游响应回传，供 handler 判定
+  // 「[上游失败] 已打印」后跳过 [网关错误]；Worker 部署下无包装注入，上游回传该头即透传
+  const traceId = request.headers.get("x-gateway-log-trace");
+  if (traceId) headers.set("x-gateway-log-trace", traceId);
 
   return new Request(opts.url, {
     method: "POST",
@@ -117,7 +121,7 @@ export async function proxyToProvider(
   );
 
   if (outcome.ok) {
-    return finalizeResponse(outcome.response, opts);
+    return finalizeResponse(outcome.response, opts, request.headers.get("x-gateway-log-trace") ?? undefined);
   }
 
   // attempt 只 return Response 或抛错：失败路径必为异常（连接超时 abort / fetch 网络错误）
@@ -131,7 +135,8 @@ export async function proxyToProvider(
 }
 
 // 透传响应头：body 原样转发，流式逐块不缓冲
-function finalizeResponse(resp: Response, opts: ProxyOptions): Response {
+// logTraceId 由请求头携带：上游失败已打印 [上游失败]，随响应回传供 handler 跳过 [网关错误]
+function finalizeResponse(resp: Response, opts: ProxyOptions, logTraceId?: string): Response {
   if (!resp.ok && !resp.body) {
     return errorResponseFor(opts.errorFormat ?? "anthropic-messages", 502, "api_error", `Upstream returned ${resp.status}`);
   }
@@ -142,6 +147,7 @@ function finalizeResponse(resp: Response, opts: ProxyOptions): Response {
     const v = resp.headers.get(h);
     if (v) responseHeaders.set(h, v);
   }
+  if (logTraceId) responseHeaders.set("x-gateway-log-trace", logTraceId);
   if (opts.anthropicStyle) {
     // 兜底转发所有 anthropic-* 响应头（含 anthropic-ratelimit-unified-*）
     for (const [k, v] of resp.headers.entries()) {

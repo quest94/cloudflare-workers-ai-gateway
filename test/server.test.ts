@@ -305,4 +305,36 @@ describe("server.ts 上游失败日志脱敏（fetchWithUpstreamLog）", () => {
     const lines = logSpy.mock.calls.flatMap((c) => c.map(String)).join("\n");
     expect(lines).not.toContain("[上游失败]");
   });
+
+  it("上游失败已打印 [上游失败] 时，响应带回关联头，handler 据此跳过 [网关错误]", async () => {
+    // handler 链路（fetch 被 stub，不经过 fetchWithUpstreamLog）：响应带关联头 → 跳过 [网关错误]
+    const upstreamFetch = vi.fn(async () => new Response('{"error":"boom"}', { status: 500, headers: { "x-gateway-log-trace": "trace-e2e" } }));
+    vi.stubGlobal("fetch", upstreamFetch);
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    const { port, close } = await startServer();
+    try {
+      await httpPost(port, "/v1/chat/completions", BODY, { authorization: "Bearer test-key" });
+    } finally {
+      await close();
+    }
+    const lines = logSpy.mock.calls.flatMap((c) => c.map(String)).join("\n");
+    expect(lines).not.toContain("[网关错误]"); // 响应带关联头 → 抑制
+  });
+
+  it("无 [上游失败] 关联的 ≥400（网关自身错误）→ 仍打印 [网关错误]", async () => {
+    // 网关自身错误（凭证缺失等）不经过上游 fetch，响应无关联头 → 照常打印
+    const upstreamFetch = vi.fn(async () => new Response("{}", { status: 401 }));
+    vi.stubGlobal("fetch", upstreamFetch);
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    const { port, close } = await startServer();
+    try {
+      await httpPost(port, "/v1/chat/completions", JSON.stringify({ model: "openai/gpt-4o" }), {
+        authorization: "Bearer sk-secret-value",
+      });
+    } finally {
+      await close();
+    }
+    const lines = logSpy.mock.calls.flatMap((c) => c.map(String)).join("\n");
+    expect(lines).toContain("[网关错误]");
+  });
 });
