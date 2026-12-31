@@ -2,11 +2,11 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync, mkdirSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { resolveLogFile, rotateLogFile, logToFile, toLogLine, LOG_MAX_BYTES, LOG_KEEP } from "../lib/log";
+import { resolveLogFile, rotateLogFile, logToFile, toLogLine, redactCredentialHeaders, credentialHeadersOnly, LOG_FILE_STAMP, LOG_MAX_BYTES, LOG_KEEP } from "../lib/log";
 
 let dir: string;
 beforeEach(() => { dir = mkdtempSync(join(tmpdir(), "serverlog-")); });
-afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
+afterEach(() => { rmSync(dir, { recursive: true, force: true }); delete process.env.LOG_FILE; });
 
 describe("toLogLine", () => {
   it("字符串参数原样拼接", () => {
@@ -88,5 +88,89 @@ describe("logToFile", () => {
     logToFile("new");
     expect(readFileSync(p, "utf8")).toBe("z".repeat(LOG_MAX_BYTES + 1)); // 未追加
     delete process.env.LOG_FILE;
+  });
+});
+
+describe("redactCredentialHeaders", () => {
+  it("凭证头值替换为 ***，其余头原样", () => {
+    expect(redactCredentialHeaders({
+      "Content-Type": "application/json",
+      Authorization: "Bearer sk-secret",
+      "x-api-key": "k",
+    })).toEqual({
+      "Content-Type": "application/json",
+      Authorization: "***",
+      "x-api-key": "***",
+    });
+  });
+  it("头名大小写不敏感", () => {
+    expect(redactCredentialHeaders({ "X-Api-Key": "k" })).toEqual({ "X-Api-Key": "***" });
+  });
+  it("多值凭证头逐值脱敏", () => {
+    expect(redactCredentialHeaders({ "x-api-key": ["a", "b"] })).toEqual({ "x-api-key": ["***", "***"] });
+  });
+  it("Headers 实例形式同样脱敏（不静默失效；Headers 归一化后键名为小写）", () => {
+    expect(redactCredentialHeaders(new Headers({ Authorization: "Bearer sk-secret", "content-type": "application/json" }))).toEqual({
+      authorization: "***",
+      "content-type": "application/json",
+    });
+  });
+  it("string[][] 形式同样脱敏", () => {
+    expect(redactCredentialHeaders([["Authorization", "Bearer sk-secret"], ["other", "keep"]] as string[][])).toEqual({
+      Authorization: "***",
+      other: "keep",
+    });
+  });
+  it("重复头名保留全部值（逐项脱敏）", () => {
+    expect(redactCredentialHeaders([["x-api-key", "a"], ["x-api-key", "b"]] as string[][])).toEqual({
+      "x-api-key": ["***", "***"],
+    });
+  });
+  it("覆盖常见凭证头命名；x-goog-api-client（客户端库标识）不误脱敏", () => {
+    const out = redactCredentialHeaders({
+      "api-key": "k1",
+      "x-auth-token": "k9",
+      "x-goog-api-key": "k2",
+      "x-azure-api-key": "k3",
+      "x-goog-api-client": "gl-node/2.1",
+      "other": "keep",
+    });
+    expect(out).toEqual({ "api-key": "***", "x-auth-token": "***", "x-goog-api-key": "***", "x-azure-api-key": "***", "x-goog-api-client": "gl-node/2.1", other: "keep" });
+  });
+});
+
+describe("credentialHeadersOnly", () => {
+  it("只保留 authorization / x-api-key / api-key 且值已脱敏", () => {
+    expect(credentialHeadersOnly({
+      "Content-Type": "application/json",
+      Authorization: "Bearer sk-secret",
+      "api-key": "k",
+    })).toEqual({ Authorization: "***", "api-key": "***" });
+  });
+  it("Headers 实例形式只筛出 authorization / x-api-key / api-key", () => {
+    expect(credentialHeadersOnly(new Headers({ Authorization: "Bearer sk-secret", "api-key": "k" }))).toEqual({
+      authorization: "***",
+      "api-key": "***",
+    });
+  });
+  it("重复头名保留全部值（逐项脱敏）", () => {
+    expect(credentialHeadersOnly([["x-api-key", "a"], ["x-api-key", "b"]] as string[][])).toEqual({
+      "x-api-key": ["***", "***"],
+    });
+  });
+});
+
+describe("resolveLogFile 日期戳", () => {
+  it("默认路径带启动日期 server.<yyyymmdd>.log（LOG_FILE 未设）", () => {
+    const prev = process.env.LOG_FILE;
+    delete process.env.LOG_FILE;
+    const p = resolveLogFile();
+    if (prev !== undefined) process.env.LOG_FILE = prev;
+    // 用例内构造期望日期戳，不依赖模块加载时刻与执行时刻同一天
+    const now = new Date();
+    const stamp = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, "0")}${String(now.getDate()).padStart(2, "0")}`;
+    expect(p.endsWith(`server.${stamp}.log`)).toBe(true);
+    // 独立格式断言：不依赖构造日期，防 padStart 失效等格式化错误
+    expect(p).toMatch(/server\.\d{8}\.log$/);
   });
 });

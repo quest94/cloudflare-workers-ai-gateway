@@ -143,14 +143,14 @@ Bash（Git Bash / WSL）：
 export VOLCENGINE_API_KEY="你的token" && npx tsx server.ts
 ```
 
-启动成功日志同时写入 `logs/server.log`（超 10MB 自动轮转，保留 5 份，`LOG_FILE` 可覆盖路径）。
+启动成功日志同时写入 `logs/server.<启动日期 yyyymmdd>.log`（超 10MB 自动轮转，保留 5 份，`LOG_FILE` 可覆盖路径）。
 
 #### 环境变量
 
 | 变量 | 作用 | 默认 |
 |------|------|------|
 | `PORT` | 监听端口 | `8787` |
-| `LOG_FILE` | 日志文件路径（超 10MB 轮转，保留 5 份） | `logs/server.log` |
+| `LOG_FILE` | 日志文件路径（超 10MB 轮转，保留 5 份） | `logs/server.<启动日期 yyyymmdd>.log` |
 
 ## 其他命令
 
