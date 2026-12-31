@@ -195,9 +195,19 @@ async function main() {
     logToFile(line);
   };
 
+  // 上游失败日志包装：仅在 server 直跑时装配 globalThis.fetch；
+  // 单测 import handler 不进 main()，fetch 保持原样，上游由 vi.stubGlobal 打桩
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (input: any, init?: any) => fetchWithUpstreamLog(realFetch, input, init);
+
   const s = createServer(handler);
   s.listen(PORT, () => {
     console.log(`llm-gateway 启动成功, 监听 http://localhost:${PORT}`);
+    // 显式格式化（不依赖 ICU locale 数据，精简构建 Node 下 toLocaleString 会降级）
+    const now = new Date();
+    const pad = (n: number) => String(n).padStart(2, "0");
+    const stamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
+    console.log(`  启动时间: ${stamp}`);
     console.log(`  日志文件: ${resolveLogFile()} (超 10MB 轮转, 保留 5 份)`);
     // 列出网关关心的凭证键（仅键名，不打印值）——兜底改写链路依赖这些键，缺失即静默降级
     try {
