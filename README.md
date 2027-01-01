@@ -130,7 +130,13 @@ npm run deploy
 
 #### 2. 启动
 
-先进入项目目录，然后按 shell 类型执行：
+先进入项目目录，然后执行：
+
+```bash
+npm run server
+```
+
+等价于 `npx tsx server.ts`（npx 按需拉取 tsx，无需额外安装）。也可按 shell 类型直接执行：
 
 PowerShell：
 

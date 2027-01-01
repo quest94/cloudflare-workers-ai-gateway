@@ -1,6 +1,6 @@
 import { CONNECT_TIMEOUT_MS } from "../common/constants";
 import { anthropicError, openaiError } from "../common/errors";
-import { upstreamTotalTimeoutMs, withUpstreamTimeout } from "./timeout";
+import { withUpstreamTimeout } from "./timeout";
 import { getForwardInfo, setForwardInfo } from "../common/utils";
 import type { Provider, RequestFormat } from "../routing/providers";
 
@@ -114,8 +114,8 @@ function parseTimeoutOpts(request: Request): { scheduleMs?: readonly number[]; m
   }
 }
 
-// 通用上游转发：POST opts.url，超时重试（默认阈值序列 10、10、20、20、此后每次 +10s 至 90s，最多重试 10 次，
-// 响应总窗口 480s），响应头按风格透传。body 原样转发不缓冲，流式响应逐块回传。
+// 通用上游转发：POST opts.url，超时重试（默认阈值序列 10、10、20、20、此后每次 +10s，最多重试 10 次，
+// 各次窗口之和 480s），响应头按风格透传。body 原样转发不缓冲，流式响应逐块回传。
 export async function proxyToProvider(
   request: Request,
   provider: Provider,
@@ -132,13 +132,21 @@ export async function proxyToProvider(
     return finalizeResponse(outcome.response, opts, request.headers.get("x-gateway-log-trace") ?? undefined);
   }
 
-  // attempt 只 return Response 或抛错：失败路径必为异常（连接超时 abort / fetch 网络错误）
-  const totalS = Math.round(upstreamTotalTimeoutMs(timeoutOpts) / 1000);
+  // attempt 只 return Response 或抛错：失败路径必为异常（超时 abort / fetch 网络错误），
+  // 故措辞用「call failed」而非「timeout」；消息用实际累计耗时（elapsedMs）而非名义总窗口；
+  // 客户端断开不重试，单独点明避免误导
+  const clientAborted = request.signal.aborted;
+  const elapsedS = Math.round(outcome.elapsedMs / 1000);
+  // 不足 1 秒的累计耗时显示 <1s，避免「after 0s」这种含糊文案
+  const elapsed = elapsedS > 0 ? `${elapsedS}s` : "<1s";
+  const message = clientAborted
+    ? `Client disconnected during upstream call (${outcome.attempts} attempt${outcome.attempts === 1 ? "" : "s"}, aborted, no retry)`
+    : `Upstream call failed after ${elapsed}, retried ${outcome.attempts - 1} times`;
   return errorResponseFor(
     opts.errorFormat ?? "anthropic-messages",
     504,
     "api_error",
-    `Upstream timeout after ${totalS}s (retried ${outcome.attempts - 1} times)`
+    message
   );
 }
 

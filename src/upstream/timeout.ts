@@ -38,15 +38,6 @@ function thresholdAt(schedule: readonly number[], i: number): number {
   return schedule[schedule.length - 1] + (i - schedule.length + 1) * step;
 }
 
-// 总超时上限 = 各次尝试的超时窗口之和（阈值按刻度表取值，序列耗尽后继续累加）。
-export function upstreamTotalTimeoutMs(opts?: UpstreamTimeoutOptions): number {
-  const schedule = resolveSchedule(opts);
-  const attempts = (opts?.maxRetries ?? UPSTREAM_MAX_RETRIES) + 1;
-  let total = 0;
-  for (let i = 0; i < attempts; i++) total += thresholdAt(schedule, i);
-  return total;
-}
-
 export async function withUpstreamTimeout<T>(
   attempt: (signal: AbortSignal) => Promise<T>,
   opts?: UpstreamTimeoutOptions
