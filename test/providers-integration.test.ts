@@ -473,7 +473,7 @@ describe("回归: 原有行为不变", () => {
 });
 
 describe("proxyToProvider 超时重试接线", () => {
-  it("上游持续超时 → 重试 maxRetries 次后返回 504，报告总超时（各次窗口累加）", async () => {
+  it("上游持续超时 → 重试 maxRetries 次后返回 504，报告实际累计耗时与重试次数", async () => {
     const fetchCalls: Request[] = [];
     vi.stubGlobal(
       "fetch",
@@ -496,8 +496,9 @@ describe("proxyToProvider 超时重试接线", () => {
     const resp = await handleRequest(req, makeGatewayEnv());
     expect(resp.status).toBe(504);
     const data = await resp.json();
-    // 总超时 = 3 次尝试窗口之和 20+30+40s = 90s；重试次数 = 2
-    expect(data.error.message).toBe("Upstream timeout after 90s (retried 2 times)");
+    // 3 次尝试各 ~200ms 失败：实际累计耗时 ~0.6s（慢机器上可能 2s），用正则容错；
+    // 重试次数 = 2
+    expect(data.error.message).toMatch(/^Upstream call failed after [12]s, retried 2 times$/);
     expect(fetchCalls.length).toBe(3);
     // 每次尝试重建 Request，signal 不同（超时 controller 驱动）
     expect(fetchCalls[0].signal).not.toBe(fetchCalls[1].signal);
@@ -530,5 +531,31 @@ describe("proxyToProvider 超时重试接线", () => {
     expect(resp.status).toBe(504);
     const data = await resp.json();
     expect(data).toMatchObject({ type: "error", error: { type: "api_error" } });
+  });
+
+  it("客户端断开 → 失败消息点明客户端断开、不重试（attempts 计 1）", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        await new Promise((r) => setTimeout(r, 200));
+        throw new TypeError("fetch failed");
+      })
+    );
+    const controller = new AbortController();
+    controller.abort();
+    const req = new Request("https://g.example.com/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer sk-openai",
+        "x-gateway-timeout-opts": JSON.stringify({ scheduleMs: [20_000, 30_000, 40_000], maxRetries: 2 }),
+      },
+      body: JSON.stringify({ model: "openai/gpt-4o", messages: [{ role: "user", content: "hi" }] }),
+      signal: controller.signal,
+    });
+    const resp = await handleRequest(req, makeGatewayEnv());
+    expect(resp.status).toBe(504);
+    const data = await resp.json();
+    expect(data.error.message).toBe("Client disconnected during upstream call (1 attempt, aborted, no retry)");
   });
 });
