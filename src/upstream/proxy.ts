@@ -87,27 +87,30 @@ async function fetchOnce(
 }
 
 // 调试 / 测试钩子：请求头 x-gateway-timeout-opts 携带 JSON
-// （{"initialMs":20,"stepMs":10,"maxRetries":2}）覆盖超时重试参数，仅调重试节奏，
+// （{"scheduleMs":[5000,5000],"maxRetries":1}）覆盖超时重试参数，仅调重试节奏，
 // 不影响转发内容；生产客户端不会发送，未携带时取默认值。
-// 值钳制：客户端可控参数必须设上限，防恶意 maxRetries 无限重试放大上游压力。
-const TIMEOUT_OPTS_LIMITS = { initialMs: 60_000, stepMs: 60_000, maxRetries: 5 } as const;
-function parseTimeoutOpts(request: Request): { initialMs?: number; stepMs?: number; maxRetries?: number } {
+// 值钳制：仅滤除非法值与负数，maxRetries 设上限（默认序列序列耗尽后按差值累加、无需逐值封顶）。
+const TIMEOUT_OPTS_LIMITS = { maxRetries: 120 } as const;
+function parseTimeoutOpts(request: Request): { scheduleMs?: readonly number[]; maxRetries?: number } {
   const raw = request.headers.get("x-gateway-timeout-opts");
   if (!raw) return {};
   try {
-    const parsed = JSON.parse(raw);
-    const opts: { initialMs?: number; stepMs?: number; maxRetries?: number } = {};
-    if (typeof parsed?.initialMs === "number") opts.initialMs = Math.min(parsed.initialMs, TIMEOUT_OPTS_LIMITS.initialMs);
-    if (typeof parsed?.stepMs === "number") opts.stepMs = Math.min(parsed.stepMs, TIMEOUT_OPTS_LIMITS.stepMs);
-    if (typeof parsed?.maxRetries === "number") opts.maxRetries = Math.min(Math.max(parsed.maxRetries, 0), TIMEOUT_OPTS_LIMITS.maxRetries);
+    const parsed = JSON.parse(raw) as { scheduleMs?: unknown; maxRetries?: unknown };
+    const opts: { scheduleMs?: readonly number[]; maxRetries?: number } = {};
+    if (Array.isArray(parsed.scheduleMs) && parsed.scheduleMs.length > 0) {
+      opts.scheduleMs = parsed.scheduleMs
+        .filter((v: unknown): v is number => typeof v === "number" && Number.isFinite(v))
+        .map((v: number) => Math.max(v, 0));
+    }
+    if (typeof parsed.maxRetries === "number") opts.maxRetries = Math.min(Math.max(parsed.maxRetries, 0), TIMEOUT_OPTS_LIMITS.maxRetries);
     return opts;
   } catch {
     return {};
   }
 }
 
-// 通用上游转发：POST opts.url，超时重试（默认 30s 起、每次重试 +10s、重试 5 次），
-// 响应头按风格透传。body 原样转发不缓冲，流式响应逐块回传。
+// 通用上游转发：POST opts.url，超时重试（默认阈值序列 10、10、20、20、此后每次 +10s 至 90s，最多重试 10 次，
+// 响应总窗口 480s），响应头按风格透传。body 原样转发不缓冲，流式响应逐块回传。
 export async function proxyToProvider(
   request: Request,
   provider: Provider,
@@ -125,12 +128,12 @@ export async function proxyToProvider(
   }
 
   // attempt 只 return Response 或抛错：失败路径必为异常（连接超时 abort / fetch 网络错误）
-  const total = upstreamTotalTimeoutMs(timeoutOpts);
+  const totalS = Math.round(upstreamTotalTimeoutMs(timeoutOpts) / 1000);
   return errorResponseFor(
     opts.errorFormat ?? "anthropic-messages",
     504,
     "api_error",
-    `Upstream timeout after ${total}ms (retried ${outcome.attempts - 1} times)`
+    `Upstream timeout after ${totalS}s (retried ${outcome.attempts - 1} times)`
   );
 }
 
