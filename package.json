@@ -6,6 +6,7 @@
 		"cf-typegen": "wrangler types",
 		"deploy": "wrangler deploy",
 		"dev": "wrangler dev",
+		"server": "npx tsx server.ts",
 		"test": "vitest run",
 		"test:watch": "vitest"
 	},
