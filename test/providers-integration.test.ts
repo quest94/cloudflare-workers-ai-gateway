@@ -489,15 +489,15 @@ describe("proxyToProvider 超时重试接线", () => {
       headers: {
         "Content-Type": "application/json",
         Authorization: "Bearer sk-openai",
-        "x-gateway-timeout-opts": JSON.stringify({ initialMs: 20, stepMs: 10, maxRetries: 2 }),
+        "x-gateway-timeout-opts": JSON.stringify({ scheduleMs: [20_000, 30_000, 40_000], maxRetries: 2 }),
       },
       body: JSON.stringify({ model: "openai/gpt-4o", messages: [{ role: "user", content: "hi" }] }),
     });
     const resp = await handleRequest(req, makeGatewayEnv());
     expect(resp.status).toBe(504);
     const data = await resp.json();
-    // 总超时 = 3 次尝试窗口之和 20+30+40 = 90ms；重试次数 = 2
-    expect(data.error.message).toBe("Upstream timeout after 90ms (retried 2 times)");
+    // 总超时 = 3 次尝试窗口之和 20+30+40s = 90s；重试次数 = 2
+    expect(data.error.message).toBe("Upstream timeout after 90s (retried 2 times)");
     expect(fetchCalls.length).toBe(3);
     // 每次尝试重建 Request，signal 不同（超时 controller 驱动）
     expect(fetchCalls[0].signal).not.toBe(fetchCalls[1].signal);
@@ -518,7 +518,7 @@ describe("proxyToProvider 超时重试接线", () => {
       headers: {
         "Content-Type": "application/json",
         "x-api-key": "sk-ant",
-        "x-gateway-timeout-opts": JSON.stringify({ initialMs: 20, stepMs: 10, maxRetries: 2 }),
+        "x-gateway-timeout-opts": JSON.stringify({ scheduleMs: [20_000, 30_000, 40_000], maxRetries: 2 }),
       },
       body: JSON.stringify({
         model: "anthropic/claude-x",

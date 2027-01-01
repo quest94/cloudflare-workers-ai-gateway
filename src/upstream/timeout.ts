@@ -1,6 +1,6 @@
-import { UPSTREAM_MAX_RETRIES, UPSTREAM_TIMEOUT_MS, UPSTREAM_TIMEOUT_STEP_MS } from "../common/constants";
+import { UPSTREAM_MAX_RETRIES, UPSTREAM_TIMEOUT_SCHEDULE_MS } from "../common/constants";
 
-// 上游整体超时包装：每次尝试独立计时，第 n 次超时阈值 = 初始值 + n × 步长。
+// 上游整体超时包装：每次尝试独立计时，阈值按刻度表取用，序列耗尽后按末次差值继续累加（不封顶）。
 // 超时 / 异常都视为可重试；客户端断开（signal 已 abort）立即放弃不重试。
 // 成功返回 { ok: true, response }；全部失败返回最后一次的超时 / 错误响应 + 累计耗时。
 export interface UpstreamTimeoutResult<T> {
@@ -19,30 +19,39 @@ export type UpstreamTimeoutOutcome<T> = UpstreamTimeoutResult<T> | UpstreamTimeo
 export interface UpstreamTimeoutOptions {
   // 客户端断开信号：已 abort 则不发起任何尝试
   clientSignal?: AbortSignal;
-  // 首次超时阈值（默认 30s），每次重试累加 10s
-  initialMs?: number;
-  // 每次重试累加的步长（默认 10s）
-  stepMs?: number;
-  // 最大重试次数（默认 5，即共 6 次尝试）
+  // 阈值刻度表（默认 defaults 的序列表），按尝试顺序取用
+  scheduleMs?: readonly number[];
+  // 最大重试次数（默认 10，即共 11 次尝试）
   maxRetries?: number;
 }
 
-// 总超时上限 = 所有尝试的超时窗口之和：Σ (initial + i × step), i = 0..maxRetries
-// （首次 initial，重试阈值递增；默认 30+40+50+60+70+80 = 330s）
+// 序列表为唯一默认参数来源；opts 携带刻度表时替换 defaults，便于对照取值。
+function resolveSchedule(opts?: UpstreamTimeoutOptions): readonly number[] {
+  const schedule = opts?.scheduleMs ?? UPSTREAM_TIMEOUT_SCHEDULE_MS;
+  return schedule.length ? schedule : [10_000];
+}
+
+// 尝试 i 的阈值：序列内逐项取用；耗尽后按末次差值继续累加（末两项相等或序列过短时差值 0，即恒定阈值）。
+function thresholdAt(schedule: readonly number[], i: number): number {
+  if (i < schedule.length) return schedule[i];
+  const step = schedule.length >= 2 ? Math.max(schedule[schedule.length - 1] - schedule[schedule.length - 2], 0) : 0;
+  return schedule[schedule.length - 1] + (i - schedule.length + 1) * step;
+}
+
+// 总超时上限 = 各次尝试的超时窗口之和（阈值按刻度表取值，序列耗尽后继续累加）。
 export function upstreamTotalTimeoutMs(opts?: UpstreamTimeoutOptions): number {
-  const initial = opts?.initialMs ?? UPSTREAM_TIMEOUT_MS;
-  const step = opts?.stepMs ?? UPSTREAM_TIMEOUT_STEP_MS;
-  const retries = opts?.maxRetries ?? UPSTREAM_MAX_RETRIES;
-  const attempts = retries + 1;
-  return attempts * initial + (step * retries * (retries + 1)) / 2;
+  const schedule = resolveSchedule(opts);
+  const attempts = (opts?.maxRetries ?? UPSTREAM_MAX_RETRIES) + 1;
+  let total = 0;
+  for (let i = 0; i < attempts; i++) total += thresholdAt(schedule, i);
+  return total;
 }
 
 export async function withUpstreamTimeout<T>(
   attempt: (signal: AbortSignal) => Promise<T>,
   opts?: UpstreamTimeoutOptions
 ): Promise<UpstreamTimeoutOutcome<T>> {
-  const initial = opts?.initialMs ?? UPSTREAM_TIMEOUT_MS;
-  const step = opts?.stepMs ?? UPSTREAM_TIMEOUT_STEP_MS;
+  const schedule = resolveSchedule(opts);
   const maxRetries = opts?.maxRetries ?? UPSTREAM_MAX_RETRIES;
   const clientSignal = opts?.clientSignal;
 
@@ -59,7 +68,7 @@ export async function withUpstreamTimeout<T>(
       return { ok: false, response: e as T, attempts, elapsedMs: totalElapsed };
     }
 
-    const timeoutMs = initial + attemptIndex * step;
+    const timeoutMs = thresholdAt(schedule, attemptIndex);
     const controller = new AbortController();
     const onClientAbort = () => controller.abort();
     if (clientSignal) {
