@@ -6,6 +6,7 @@
 import { handleRequest } from "./src/entry/index";
 import type { Env } from "./src/common/env";
 import { credentialHeadersOnly, logToFile, redactCredentialHeaders, resolveLogFile, toLogLine } from "./lib/log";
+import { getForwardInfo } from "./src/common/utils";
 import { createServer } from "node:http";
 import { realpathSync, readFileSync, existsSync } from "node:fs";
 import { join, dirname } from "node:path";
@@ -91,9 +92,11 @@ export const handler = async (req: any, res: any) => {
       const bodyObj = bodyText ? JSON.parse(bodyText) : {};
       const authHeaders = credentialHeadersOnly(req.headers);
       const respBody = await response.clone().text().catch(() => "(unreadable)");
+      // 实际转发目标（router 注入的分类器兜底改写后真实 provider/model），回退客户端 model
+      const forwardInfo = getForwardInfo(request) ?? bodyObj.model ?? "(missing)";
       console.log(`\n[网关错误] ${response.status}`);
       console.log(`  入口: ${req.method} ${url.pathname}`);
-      console.log(`  model: ${bodyObj.model ?? "(missing)"}`);
+      console.log(`  model: ${forwardInfo}`);
       console.log(`  凭证头: ${JSON.stringify(authHeaders)}`);
       console.log(`  响应体: ${respBody}`);
     } catch {}
@@ -161,7 +164,10 @@ export async function fetchWithUpstreamLog(realFetchImpl: typeof fetch, input: a
         input instanceof Request ? input.headers : init?.headers ?? {}
       );
       const respBody = await resp.clone().text().catch(() => "(unreadable)");
+      // 实际转发目标（router 经旁路映射注入的分类器兜底改写后真实 provider/model）
+      const forwardInfo = input instanceof Request ? (getForwardInfo(input) ?? "(unknown)") : "(unknown)";
       console.log(`\n[上游失败] ${resp.status} ${resp.statusText}`);
+      console.log(`  转发: ${forwardInfo}`);
       console.log(`  请求: ${reqUrl}`);
       console.log(`  请求头: ${JSON.stringify(reqHeaders)}`);
       console.log(`  请求体: ${reqBodyText}`);

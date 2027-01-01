@@ -1,6 +1,7 @@
 import { CONNECT_TIMEOUT_MS } from "../common/constants";
 import { anthropicError, openaiError } from "../common/errors";
 import { upstreamTotalTimeoutMs, withUpstreamTimeout } from "./timeout";
+import { getForwardInfo, setForwardInfo } from "../common/utils";
 import type { Provider, RequestFormat } from "../routing/providers";
 
 export interface ProxyOptions {
@@ -53,13 +54,17 @@ function buildProxyRequest(
   // 「[上游失败] 已打印」后跳过 [网关错误]；Worker 部署下无包装注入，上游回传该头即透传
   const traceId = request.headers.get("x-gateway-log-trace");
   if (traceId) headers.set("x-gateway-log-trace", traceId);
-
-  return new Request(opts.url, {
+  // 实际转发目标（router 经旁路映射注入的真实 provider/model）：写入上游请求的旁路
+  // 映射供 server.ts [上游失败] 日志读取；请求头与客户端原请求均不动
+  const forwardInfo = getForwardInfo(request);
+  const proxyReq = new Request(opts.url, {
     method: "POST",
     headers,
     body: bodyText,
     signal,
   });
+  if (forwardInfo) setForwardInfo(proxyReq, forwardInfo);
+  return proxyReq;
 }
 
 // 单次尝试：连接超时兜底 + 客户端断开透传。

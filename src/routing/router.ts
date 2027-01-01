@@ -2,6 +2,7 @@ import { listPrefixes, findProviderByModel, splitModel, upstreamFormat, type Pro
 import { applyClassifierFallback } from "./classifier";
 import { handleViaWorkersAI, handleMessagesViaWorkersAI, checkAccessAuth } from "../upstream/workers-ai";
 import { handleHttpUpstream } from "../upstream/http-upstream";
+import { setForwardInfo } from "../common/utils";
 import type { Env } from "../common/env";
 
 // Provider 分流入口：先定上游消息格式，再按格式分发处理逻辑。
@@ -33,6 +34,10 @@ export async function routeToProvider(
   const provider = (fallback ?? resolved).provider;
   const upstreamModel = (fallback ?? resolved).upstreamModel;
   const apiKeyOverride = fallback?.apiKey;
+
+  // 日志钩子：实际转发的 provider/model 经旁路映射传给 server.ts 日志（兜底改写后客户端
+  // model 与实际不符）；不写请求头，透传给上游的请求头由 proxy 构造时写入
+  setForwardInfo(request, `${provider.prefix}/${upstreamModel}`);
 
   // 先确定上游消息格式，再按格式分发处理逻辑
   const format = upstreamFormat(provider, entryFormat);

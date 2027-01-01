@@ -1,5 +1,16 @@
 import { CJK_RE } from "./constants";
 
+// 实际转发目标（分类器兜底改写后的真实 provider/model）旁路映射：
+// router 写入、server.ts 日志读取，不进请求头——上游透传头由 proxy 构造时按需写入，
+// 避免在客户端原请求上 mutate headers（Request.headers 冻结，mutate 会抛错）。
+const FORWARD_INFO = new WeakMap<Request, string>();
+export function setForwardInfo(request: Request, info: string): void {
+  FORWARD_INFO.set(request, info);
+}
+export function getForwardInfo(request: Request): string | undefined {
+  return FORWARD_INFO.get(request);
+}
+
 // 启发式 token 估算（中日韩字符约 1 token，其他字符 0.25 token）
 export function estimateTokens(text: string): number {
   if (!text) return 0;
